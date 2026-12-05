@@ -1,0 +1,56 @@
+name: Repository Policy
+
+on:
+  pull_request:
+    branches: [master]
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-conventions-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pr-conventions:
+    name: PR Conventions
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check PR and commit titles
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        shell: python
+        run: |
+          import os
+          import re
+          import subprocess
+
+          title_pattern = re.compile(
+              r"^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)"
+              r"\([^()\s]+\): (\S.*)$"
+          )
+          titles = {"PR title": os.environ["PR_TITLE"]}
+          commit_range = f"{os.environ['BASE_SHA']}..{os.environ['HEAD_SHA']}"
+          commits = subprocess.check_output(
+              ["git", "log", "--format=%h %s", commit_range],
+              encoding="utf-8",
+          )
+          for line in commits.splitlines():
+              sha, _, subject = line.partition(" ")
+              titles[f"Commit {sha} title"] = subject
+
+          failed = False
+          for label, title in titles.items():
+              match = title_pattern.fullmatch(title)
+              if not match or not re.search(r"[一-鿿]", match[2]):
+                  print(f"::error::{label} must match 'type(scope): Chinese description'.")
+                  failed = True
+          raise SystemExit(int(failed))
