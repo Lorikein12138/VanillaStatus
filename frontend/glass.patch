@@ -1,5 +1,5 @@
 diff --git a/komari-theme.json b/komari-theme.json
-index ef4fe16..ab5584e 100644
+index ef4fe16..76f4d60 100644
 --- a/komari-theme.json
 +++ b/komari-theme.json
 @@ -2,7 +2,7 @@
@@ -7,7 +7,7 @@ index ef4fe16..ab5584e 100644
    "short": "Glass",
    "description": "一个轻量的Komari主题。",
 -  "version": "1.2.7",
-+  "version": "1.2.8",
++  "version": "1.2.9",
    "author": "mengying",
    "url": "https://github.com/imengying/Komari-Glass",
    "preview": "dist/preview.png",
@@ -59,7 +59,7 @@ index 37ed787..51040fc 100644
            <HomePage />
          ) : route.name === "instance" ? (
 diff --git a/src/components/NodeCard.tsx b/src/components/NodeCard.tsx
-index 22c9502..718ff13 100644
+index 22c9502..bb52462 100644
 --- a/src/components/NodeCard.tsx
 +++ b/src/components/NodeCard.tsx
 @@ -9,6 +9,7 @@ import {
@@ -93,7 +93,7 @@ index 22c9502..718ff13 100644
 -    node.net_total_down,
 -    node.traffic_limit_type
 -  );
-+  const { allows } = useApp();
++  const { allows, pingAccess } = useApp();
 +  const offline = allows("online") && node.online === false;
 +  const memPct = node.ram !== undefined && node.mem_total > 0 ? safeDiv(node.ram, node.mem_total) : undefined;
 +  const diskPct = node.disk !== undefined && node.disk_total > 0 ? safeDiv(node.disk, node.disk_total) : undefined;
@@ -121,7 +121,7 @@ index 22c9502..718ff13 100644
 +  const tags = allows("tags") ? parseNodeTags(node.tags) : [];
 +  const latency = allows("latency");
 +  const loss = allows("loss");
-+  const ping = useNodePingStats(node.uuid, pingEnabled && (latency || loss), 1, showCarrierPing ? pingTaskSelection : null, loss);
++  const ping = useNodePingStats(node.uuid, pingAccess, pingEnabled && (latency || loss), 1, showCarrierPing ? pingTaskSelection : null, loss);
    const offlineTime = formatOfflineTime(node.updated_at_live || node.updated_at);
 -  const trafficValueClassName = limited
 -    ? trafficPct >= 95
@@ -362,7 +362,7 @@ index 22c9502..718ff13 100644
 -            dimmed={!node.online}
 -          />
 +        {pingEnabled && (latency || loss) && (showCarrierPing ? (
-+          <PingTaskPanels rows={ping.tasks} loading={ping.loading} dimmed={offline} latency={latency} loss={loss} />
++          <PingTaskPanels rows={ping.tasks} dimmed={offline} latency={latency} loss={loss} />
          ) : (
            <div className="grid grid-cols-2 gap-1.5">
 -            <PingPanel
@@ -430,15 +430,17 @@ index 22c9502..718ff13 100644
      </div>
    );
  }
-@@ -426,15 +371,19 @@ function PingTaskPanels({
+@@ -424,17 +369,19 @@ function PingPanel({
+ 
+ function PingTaskPanels({
    rows,
-   loading,
+-  loading,
    dimmed,
 +  latency,
 +  loss,
  }: {
    rows: NodePingTaskRow[];
-   loading: boolean;
+-  loading: boolean;
    dimmed?: boolean;
 +  latency: boolean;
 +  loss: boolean;
@@ -447,13 +449,46 @@ index 22c9502..718ff13 100644
      <div className={cn("grid grid-cols-2 gap-1.5", dimmed && "blur-xs opacity-50")}>
 -      <PingTaskColumn title="延迟" rows={rows} loading={loading} kind="latency" />
 -      <PingTaskColumn title="丢包" rows={rows} loading={loading} kind="loss" />
-+      {latency && <PingTaskColumn title="延迟" rows={rows} loading={loading} kind="latency" />}
-+      {loss && <PingTaskColumn title="丢包" rows={rows} loading={loading} kind="loss" />}
++      {latency && <PingTaskColumn title="延迟" rows={rows} kind="latency" />}
++      {loss && <PingTaskColumn title="丢包" rows={rows} kind="loss" />}
      </div>
    );
  }
+@@ -442,21 +389,16 @@ function PingTaskPanels({
+ function PingTaskColumn({
+   title,
+   rows,
+-  loading,
+   kind,
+ }: {
+   title: string;
+   rows: NodePingTaskRow[];
+-  loading: boolean;
+   kind: "latency" | "loss";
+ }) {
+   return (
+     <div className="node-data-panel group/ping-panel h-[7.75rem] gap-1.5 !overflow-visible p-2">
+       <div className="flex items-center justify-between gap-2 text-[11px] leading-none">
+         <span className="text-muted-foreground">{title}</span>
+-        {loading ? (
+-          <span className="text-[10px] text-muted-foreground">加载中</span>
+-        ) : null}
+       </div>
+       {rows.length ? (
+         <div className="flex min-h-0 flex-1 flex-col justify-between gap-1">
+@@ -481,10 +423,6 @@ function PingTaskColumn({
+             </div>
+           ))}
+         </div>
+-      ) : loading ? (
+-        <div className="flex flex-1 items-center justify-center text-[10px] text-muted-foreground">
+-          正在获取数据
+-        </div>
+       ) : (
+         <div className="flex-1" aria-hidden="true" />
+       )}
 diff --git a/src/components/StatsBar.tsx b/src/components/StatsBar.tsx
-index 75d7710..519d88c 100644
+index 75d7710..8f7b176 100644
 --- a/src/components/StatsBar.tsx
 +++ b/src/components/StatsBar.tsx
 @@ -61,13 +61,13 @@ function StatItem({
@@ -461,14 +496,14 @@ index 75d7710..519d88c 100644
  
  export function StatsBar() {
 -  const { overview, settings } = useApp();
-+  const { overview, settings, allows } = useApp();
++  const { overview, settings, allows, liveReady, onlineKnown } = useApp();
    if (!settings.showStatsBar) return null;
  
    const traffic = formatBytesSplit(overview.trafficTotal);
    const items: React.ReactNode[] = [];
  
 -  if (settings.showOnline) {
-+  if (settings.showOnline && allows("online")) {
++  if (settings.showOnline && onlineKnown && allows("online") && overview.total > 0) {
      items.push(
        <StatItem
          key="online"
@@ -503,9 +538,9 @@ index 75d7710..519d88c 100644
    }
  
 -  if (settings.showTraffic) {
-+  const trafficUp = allows("net_total_up");
-+  const trafficDown = allows("net_total_down");
-+  if (settings.showTraffic && (trafficUp || trafficDown)) {
++  const trafficUp = allows("net_total_up") && overview.measured.trafficUp;
++  const trafficDown = allows("net_total_down") && overview.measured.trafficDown;
++  if (settings.showTraffic && liveReady && (trafficUp || trafficDown)) {
      items.push(
        <StatItem
          key="traffic"
@@ -534,9 +569,9 @@ index 75d7710..519d88c 100644
    }
  
 -  if (settings.showSpeed) {
-+  const speedUp = allows("net_up");
-+  const speedDown = allows("net_down");
-+  if (settings.showSpeed && (speedUp || speedDown)) {
++  const speedUp = allows("net_up") && overview.measured.speedUp;
++  const speedDown = allows("net_down") && overview.measured.speedDown;
++  if (settings.showSpeed && liveReady && (speedUp || speedDown)) {
      items.push(
        <StatItem
          key="speed"
@@ -1193,27 +1228,69 @@ index bb327e9..1da2702 100644
          ) : null}
        </div>
 diff --git a/src/contexts/AppProvider.tsx b/src/contexts/AppProvider.tsx
-index ca33e5f..02052f7 100644
+index ca33e5f..c18cebb 100644
 --- a/src/contexts/AppProvider.tsx
 +++ b/src/contexts/AppProvider.tsx
-@@ -30,6 +30,7 @@ import {
+@@ -29,11 +29,11 @@ import {
+   mergeThemeSettings,
    resolveBackground,
  } from "@/lib/theme-settings";
- import { getLiveWebSocket } from "@/lib/websocket";
-+import { clearPingCache } from "@/hooks/useNodePingStats";
+-import { getLiveWebSocket } from "@/lib/websocket";
++import { getLiveWebSocket, type LiveFrame } from "@/lib/websocket";
++import { clearPingCache, prewarmHomepagePing, type PingAccess } from "@/hooks/useNodePingStats";
  import type {
    Appearance,
    DisplayNode,
-@@ -44,6 +45,8 @@ interface AppContextValue {
+-  LiveStatusMap,
+   MetricDefinition,
+   NodeData,
+   PublicInfo,
+@@ -44,6 +44,11 @@ interface AppContextValue {
    loading: boolean;
    error: string | null;
    publicInfo: PublicInfo | null;
 +  allows: (field: string) => boolean;
 +  visibilityEpoch: number;
++  pingAccess: PingAccess | null;
++  liveReady: boolean;
++  onlineKnown: boolean;
    nodes: DisplayNode[];
    metricRetention: MetricRetention;
    overview: ReturnType<typeof calcOverview>;
-@@ -78,7 +81,8 @@ function getRetentionHours(
+@@ -63,6 +68,32 @@ interface MetricRetention {
+   pingHours: number;
+ }
+ 
++const HOME_STARTUP_BUDGET = 1800;
++const REQUEST_TIMEOUT = 8000;
++const EMPTY_RETENTION = { loadHours: 0, pingHours: 0 };
++const HOME_LIVE_FIELDS = [
++  "online", "uptime", "cpu", "memory", "disk", "load",
++  "net_up", "net_down", "net_total_up", "net_total_down",
++];
++
++function waitForHomepage(ready: Promise<unknown>, deadline: number, signal: AbortSignal) {
++  return new Promise<void>((resolve) => {
++    const remaining = deadline - performance.now();
++    if (signal.aborted || remaining <= 0) {
++      resolve();
++      return;
++    }
++    const done = () => {
++      window.clearTimeout(timer);
++      signal.removeEventListener("abort", done);
++      resolve();
++    };
++    const timer = window.setTimeout(done, remaining);
++    signal.addEventListener("abort", done, { once: true });
++    void ready.then(done, done);
++  });
++}
++
+ const LOAD_METRIC_KEYS = [
+   "cpu.usage",
+   "memory.used",
+@@ -78,7 +109,8 @@ function getRetentionHours(
    const byName = new Map(
      definitions.map((definition) => [definition.name, definition.retention_days])
    );
@@ -1223,7 +1300,7 @@ index ca33e5f..02052f7 100644
  }
  
  function resolveMetricRetention(
-@@ -86,7 +90,7 @@ function resolveMetricRetention(
+@@ -86,7 +118,7 @@ function resolveMetricRetention(
  ): MetricRetention {
    return {
      loadHours: getRetentionHours(definitions, LOAD_METRIC_KEYS),
@@ -1232,21 +1309,32 @@ index ca33e5f..02052f7 100644
    };
  }
  
-@@ -116,6 +120,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
+@@ -116,12 +148,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
    const [loading, setLoading] = useState(true);
    const [error, setError] = useState<string | null>(null);
    const [publicInfo, setPublicInfo] = useState<PublicInfo | null>(null);
 +  const [visibilityEpoch, setVisibilityEpoch] = useState(0);
    const [rawNodes, setRawNodes] = useState<NodeData[]>([]);
-   const [liveMap, setLiveMap] = useState<LiveStatusMap | null>(null);
-   const [metricRetention, setMetricRetention] = useState<MetricRetention>({
-@@ -129,6 +134,23 @@ export function AppProvider({ children }: { children: ReactNode }) {
+-  const [liveMap, setLiveMap] = useState<LiveStatusMap | null>(null);
+-  const [metricRetention, setMetricRetention] = useState<MetricRetention>({
+-    loadHours: 0,
+-    pingHours: 0,
+-  });
++  const [liveFrame, setLiveFrame] = useState<LiveFrame | null>(null);
++  const [pingAccess, setPingAccess] = useState<PingAccess | null>(null);
++  const [metricRetention, setMetricRetention] = useState<MetricRetention>(EMPTY_RETENTION);
+   const [route, setRoute] = useState<Route>({ name: "home" });
+   const [appearance, setAppearanceState] = useState<Appearance>("system");
+   const [systemDark, setSystemDark] = useState(false);
+@@ -129,6 +160,30 @@ export function AppProvider({ children }: { children: ReactNode }) {
      FALLBACK_EXCHANGE_RATES
    );
    const themeSwitchFrame = useRef<number | null>(null);
 +  const loadedVersion = useRef<string | undefined>(undefined);
 +  const requestSequence = useRef(0);
-+  const polling = useRef(false);
++  const polling = useRef<symbol | null>(null);
++  const monitoring = useRef<AbortController | null>(null);
++  const retryMetricDefinitions = useRef<(() => Promise<void>) | null>(null);
 +
 +  const allows = useCallback(
 +    (field: string) => publicInfo?.visitor_access === true && publicInfo.visitor_visibility?.[field] === true,
@@ -1256,22 +1344,28 @@ index ca33e5f..02052f7 100644
 +  const clearMonitoring = useCallback(() => {
 +    ++requestSequence.current;
 +    loadedVersion.current = undefined;
++    monitoring.current?.abort();
++    monitoring.current = null;
++    retryMetricDefinitions.current = null;
 +    clearPingCache();
 +    setRawNodes([]);
-+    setLiveMap(null);
++    setLiveFrame(null);
++    setPingAccess(null);
++    setMetricRetention(EMPTY_RETENTION);
 +    setVisibilityEpoch((value) => value + 1);
 +  }, []);
  
    const settings = useMemo(
      () => mergeThemeSettings(publicInfo?.theme_settings),
-@@ -165,27 +187,90 @@ export function AppProvider({ children }: { children: ReactNode }) {
+@@ -165,27 +220,187 @@ export function AppProvider({ children }: { children: ReactNode }) {
      }
    }, []);
  
 -  const refresh = useCallback(async () => {
-+  const syncVisibility = useCallback(async (force: boolean) => {
++  const syncVisibility = useCallback(async function sync(force: boolean) {
 +    if (!force && polling.current) return;
-+    polling.current = true;
++    const run = Symbol();
++    polling.current = run;
 +    let request = ++requestSequence.current;
      try {
 -      setError(null);
@@ -1280,35 +1374,133 @@ index ca33e5f..02052f7 100644
 -        fetchNodes(),
 -        fetchMetricDefinitions(),
 -      ]);
-+      const pub = await fetchPublicInfo();
++      const pub = await fetchPublicInfo(AbortSignal.timeout(REQUEST_TIMEOUT));
 +      if (request !== requestSequence.current) return;
 +      const version = pub.visitor_visibility_version;
-+      if (!force && loadedVersion.current === version) return;
-+      if (loadedVersion.current !== version || force) {
-+        clearMonitoring();
-+        request = requestSequence.current;
++      if (!force && loadedVersion.current && loadedVersion.current === version && pub.visitor_access === true) {
++        void retryMetricDefinitions.current?.();
++        return;
 +      }
++
++      clearMonitoring();
++      request = requestSequence.current;
        setPublicInfo(pub);
+-      setRawNodes(nodes);
+-      setMetricRetention(resolveMetricRetention(metricDefinitions));
 +      setError(null);
-+      if (!version || pub.visitor_access !== true) {
-+        setLoading(false);
-+        return;
-+      }
++      if (!version || pub.visitor_access !== true) return;
 +      setLoading(true);
-+      const [nodes, metricDefinitions] = await Promise.all([fetchNodes(), fetchMetricDefinitions()]);
-+      if (request !== requestSequence.current) return;
-+      // Confirm the nodes and definitions were fetched for the same view.
-+      const current = await fetchPublicInfo();
-+      if (request !== requestSequence.current) return;
-+      if (current.visitor_visibility_version !== version || current.visitor_access !== true) {
-+        setPublicInfo(current);
-+        return;
++
++      const deadline = performance.now() + HOME_STARTUP_BUDGET;
++      const home = parsePath(window.location.pathname).name === "home";
++      const group = new AbortController();
++      const signal = group.signal;
++      monitoring.current = group;
++      const requestSignal = () => AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT)]);
++      const restart = () => {
++        if (signal.aborted) return;
++        clearMonitoring();
++        setPublicInfo(null);
++        setLoading(true);
++        void sync(true);
++      };
++
++      let verification: Promise<boolean> | null = null;
++      const access: PingAccess = {
++        signal,
++        confirm: () => {
++          if (signal.aborted) return Promise.resolve(false);
++          if (verification) return verification;
++          verification = fetchPublicInfo(requestSignal()).then((current) => {
++            if (signal.aborted) return false;
++            if (current.visitor_visibility_version !== version || current.visitor_access !== true) {
++              restart();
++              return false;
++            }
++            return true;
++          }).finally(() => {
++            verification = null;
++          });
++          return verification;
++        },
++      };
++
++      let published = false;
++      let pendingFrame: LiveFrame | null = null;
++      let firstFrameReady = () => {};
++      const firstFrame = new Promise<void>((resolve) => { firstFrameReady = resolve; });
++      const ws = getLiveWebSocket();
++      const unsubscribe = ws.subscribe((frame, frameVersion) => {
++        if (signal.aborted) return;
++        if (frame && frameVersion === version) {
++          pendingFrame = frame;
++          firstFrameReady();
++          if (published) setLiveFrame(frame);
++        } else if (frame || frameVersion) {
++          restart();
++        } else {
++          pendingFrame = null;
++          if (published) {
++            setLiveFrame(null);
++            void sync(false);
++          }
++        }
++      });
++      signal.addEventListener("abort", () => {
++        unsubscribe();
++        ws.disconnect();
++        firstFrameReady();
++      }, { once: true });
++      ws.connect();
++
++      let retention = EMPTY_RETENTION;
++      let definitionsLoaded = false;
++      let metricsRequest: Promise<void> | null = null;
++      const visible = (field: string) => pub.visitor_visibility?.[field] === true;
++      const nodeRequest = fetchNodes(requestSignal());
++      const loadMetricDefinitions = () => {
++        if (definitionsLoaded || signal.aborted) return Promise.resolve();
++        if (metricsRequest) return metricsRequest;
++        metricsRequest = fetchMetricDefinitions(requestSignal()).then(async (definitions) => {
++          if (signal.aborted) return;
++          const nextRetention = resolveMetricRetention(definitions);
++          if (published && (!await access.confirm() || signal.aborted)) return;
++          retention = nextRetention;
++          definitionsLoaded = true;
++
++          const warmHomepage = home && retention.pingHours >= 1 && (visible("latency") || visible("loss"));
++          const nodes = warmHomepage ? await nodeRequest : [];
++          if (signal.aborted) return;
++          const warming = warmHomepage ? prewarmHomepagePing(nodes.map((node) => node.uuid), access) : undefined;
++          if (published) setMetricRetention(retention);
++          await warming;
++        }).catch(() => undefined).finally(() => {
++          metricsRequest = null;
++        });
++        return metricsRequest;
++      };
++      retryMetricDefinitions.current = loadMetricDefinitions;
++      const metricsReady = loadMetricDefinitions();
++
++      const nodes = await nodeRequest;
++      if (signal.aborted || request !== requestSequence.current) return;
++      const waitForFrame = home && nodes.length > 0 && HOME_LIVE_FIELDS.some(visible);
++      if (home) {
++        await waitForHomepage(Promise.all([metricsReady, waitForFrame ? firstFrame : undefined]), deadline, signal);
++      } else {
++        await metricsReady;
 +      }
-+      loadedVersion.current = version;
-       setRawNodes(nodes);
-       setMetricRetention(resolveMetricRetention(metricDefinitions));
++      // The optional startup wait can expire with requests still running.
++      // Confirm the scope before making any prepared data visible.
++      if (!await access.confirm() || signal.aborted || request !== requestSequence.current) return;
  
 -      // init appearance from localStorage or theme default
++      published = true;
++      loadedVersion.current = version;
++      setRawNodes(nodes);
++      setLiveFrame(pendingFrame);
++      setMetricRetention(retention);
++      setPingAccess(access);
        const defaults = mergeThemeSettings(pub.theme_settings);
        setAppearanceState(readStoredAppearance(defaults.defaultAppearance));
      } catch (e) {
@@ -1321,7 +1513,7 @@ index ca33e5f..02052f7 100644
 +      }
      } finally {
 -      setLoading(false);
-+      polling.current = false;
++      if (polling.current === run) polling.current = null;
 +      if (request === requestSequence.current) setLoading(false);
      }
 -  }, []);
@@ -1333,7 +1525,6 @@ index ca33e5f..02052f7 100644
 +      clearMonitoring();
 +      setPublicInfo(null);
 +      setLoading(true);
-+      getLiveWebSocket().disconnect();
 +    };
 +    const revalidate = () => {
 +      if (document.visibilityState === "visible") {
@@ -1356,6 +1547,7 @@ index ca33e5f..02052f7 100644
 +    window.addEventListener("storage", onAuthChange);
 +    return () => {
 +      ++requestSequence.current;
++      monitoring.current?.abort();
 +      window.clearInterval(timer);
 +      document.removeEventListener("visibilitychange", revalidate);
 +      window.removeEventListener("pagehide", suspend);
@@ -1366,64 +1558,73 @@ index ca33e5f..02052f7 100644
  
    // bootstrap
    useEffect(() => {
-@@ -243,15 +328,26 @@ export function AppProvider({ children }: { children: ReactNode }) {
- 
-   // live websocket
-   useEffect(() => {
--    if (loading) return;
-+    if (loading || publicInfo?.visitor_access !== true || !loadedVersion.current) return;
-     const ws = getLiveWebSocket();
--    const unsub = ws.subscribe(setLiveMap);
-+    const unsub = ws.subscribe((map, version) => {
-+      if (map && version === loadedVersion.current) {
-+        setLiveMap(map);
-+      } else if (version || map) {
-+        clearMonitoring();
-+        setLoading(true);
-+        void refresh();
-+      } else {
-+        setLiveMap(null);
-+        void syncVisibility(false);
-+      }
-+    });
-     ws.connect();
-     return () => {
-       unsub();
-       ws.disconnect();
+@@ -241,18 +456,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
      };
--  }, [loading]);
-+  }, [loading, publicInfo?.visitor_access, visibilityEpoch, clearMonitoring, refresh, syncVisibility]);
+   }, []);
  
+-  // live websocket
+-  useEffect(() => {
+-    if (loading) return;
+-    const ws = getLiveWebSocket();
+-    const unsub = ws.subscribe(setLiveMap);
+-    ws.connect();
+-    return () => {
+-      unsub();
+-      ws.disconnect();
+-    };
+-  }, [loading]);
+-
    // apply dark class + background
    useEffect(() => {
-@@ -277,8 +373,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
+     const root = document.documentElement;
+@@ -277,8 +480,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
    // Komari's admin node list stores its drag-and-drop order in `weight`.
    const nodes = useMemo(
      () =>
 -      mergeNodes(rawNodes, liveMap).sort((a, b) => a.weight - b.weight),
 -    [rawNodes, liveMap]
-+      mergeNodes(rawNodes, liveMap, allows("online")).sort((a, b) => a.weight - b.weight),
-+    [rawNodes, liveMap, allows]
++      mergeNodes(rawNodes, liveFrame?.data ?? null, liveFrame?.onlineKnown === true && allows("online"))
++        .sort((a, b) => a.weight - b.weight),
++    [rawNodes, liveFrame, allows]
    );
  
    const overview = useMemo(
-@@ -331,6 +427,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
+@@ -331,6 +535,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
      loading,
      error,
      publicInfo,
 +    allows,
 +    visibilityEpoch,
++    pingAccess,
++    liveReady: liveFrame !== null,
++    onlineKnown: liveFrame?.onlineKnown === true,
      nodes,
      metricRetention,
      overview,
 diff --git a/src/hooks/useNodePingStats.ts b/src/hooks/useNodePingStats.ts
-index 9648911..2c6ea6d 100644
+index 9648911..0f036e5 100644
 --- a/src/hooks/useNodePingStats.ts
 +++ b/src/hooks/useNodePingStats.ts
-@@ -60,6 +60,12 @@ const BAR_COUNT = 20;
+@@ -41,7 +41,11 @@ interface NodePingStats {
+   lossDisplay: string;
+   latencyBars: PingBar[];
+   lossBars: PingBar[];
+-  loading: boolean;
++}
++
++export interface PingAccess {
++  signal: AbortSignal;
++  confirm: () => Promise<boolean>;
+ }
+ 
+ interface PingData {
+@@ -59,7 +63,15 @@ const MAX_POINTS = 6000;
+ const BAR_COUNT = 20;
  const CACHE_TTL = 60_000;
  const REFRESH_INTERVAL = 60_000;
++const PING_REQUEST_TIMEOUT = 8000;
  const cache = new Map<string, CacheEntry>();
++const requestLanes = new WeakMap<PingAccess, { tail: Promise<unknown>[]; next: number }>();
 +let cacheGeneration = 0;
 +
 +export function clearPingCache() {
@@ -1433,7 +1634,7 @@ index 9648911..2c6ea6d 100644
  
  const PING_SLOTS = [
    {
-@@ -68,18 +74,18 @@ const PING_SLOTS = [
+@@ -68,18 +80,18 @@ const PING_SLOTS = [
      color: "#fb7185",
      aliases: ["电信", "chinatelecom", "telecom", "ctcc"],
    },
@@ -1458,33 +1659,158 @@ index 9648911..2c6ea6d 100644
  ] as const;
  
  function normalizeTaskName(name: string): string {
-@@ -143,12 +149,14 @@ async function loadPingData(
+@@ -120,10 +132,10 @@ function selectAutomaticPingTasks(
+   return selected;
+ }
+ 
+-async function fetchPingData(uuid: string, hours: number): Promise<PingData> {
++async function fetchPingData(uuid: string, hours: number, signal: AbortSignal): Promise<PingData> {
+   const [history, stats] = await Promise.all([
+-    fetchPingHistory(uuid, hours),
+-    fetchPingMetricStats(uuid, hours, MAX_POINTS).catch(() => null),
++    fetchPingHistory(uuid, hours, signal),
++    fetchPingMetricStats(uuid, hours, MAX_POINTS, signal).catch(() => null),
+   ]);
+   return {
+     history,
+@@ -134,8 +146,10 @@ async function fetchPingData(uuid: string, hours: number): Promise<PingData> {
+ async function loadPingData(
+   uuid: string,
+   hours: number,
+-  force = false
++  access: PingAccess,
++  force = false,
+ ): Promise<PingData> {
++  access.signal.throwIfAborted();
+   const key = `${uuid}:${hours}`;
+   const hit = cache.get(key);
+   if (hit?.promise) return hit.promise;
+@@ -143,12 +157,27 @@ async function loadPingData(
      return hit.data;
    }
  
+-  const promise = fetchPingData(uuid, hours)
+-    .then((data) => {
++  let lanes = requestLanes.get(access);
++  if (!lanes) {
++    lanes = { tail: [Promise.resolve(), Promise.resolve()], next: 0 };
++    requestLanes.set(access, lanes);
++  }
++  const lane = lanes.next++ % lanes.tail.length;
 +  const generation = cacheGeneration;
-   const promise = fetchPingData(uuid, hours)
-     .then((data) => {
--      cache.set(key, { at: Date.now(), data });
-+      if (generation === cacheGeneration) cache.set(key, { at: Date.now(), data });
++  const promise = lanes.tail[lane].then(() => {
++    access.signal.throwIfAborted();
++    const signal = AbortSignal.any([access.signal, AbortSignal.timeout(PING_REQUEST_TIMEOUT)]);
++    return fetchPingData(uuid, hours, signal);
++  })
++    .then(async (data) => {
++      if (!await access.confirm() || generation !== cacheGeneration) {
++        throw new DOMException("Monitoring visibility changed", "AbortError");
++      }
+       cache.set(key, { at: Date.now(), data });
        return data;
      })
      .catch((error) => {
-+      if (generation !== cacheGeneration) throw error;
++      if (generation !== cacheGeneration || access.signal.aborted || error?.name === "AbortError") throw error;
        if (hit?.data) {
          cache.set(key, { at: hit.at, data: hit.data });
          return hit.data;
-@@ -201,7 +209,8 @@ export function useNodePingStats(
+@@ -158,9 +187,15 @@ async function loadPingData(
+     });
+ 
+   cache.set(key, { at: hit?.at ?? 0, data: hit?.data, promise });
++  lanes.tail[lane] = promise.catch(() => undefined);
+   return promise;
+ }
+ 
++export async function prewarmHomepagePing(uuids: string[], access: PingAccess) {
++  // Reserve every request in the cache before cards can mount.
++  await Promise.allSettled(uuids.map((uuid) => loadPingData(uuid, 1, access)));
++}
++
+ function latencyClass(ms: number): string {
+   if (ms <= 60) return "bg-signal-1";
+   if (ms <= 100) return "bg-signal-2";
+@@ -199,70 +234,59 @@ function average(values: number[]): number {
+ 
+ export function useNodePingStats(
    uuid: string,
++  access: PingAccess | null,
    enabled = true,
    hours = 1,
 -  selection: PingTaskSelection | null = null
 +  selection: PingTaskSelection | null = null,
 +  showLoss = true,
  ): NodePingStats {
-   const [data, setData] = useState<PingData | null>(null);
-   const [loading, setLoading] = useState(false);
-@@ -262,7 +271,8 @@ export function useNodePingStats(
+-  const [data, setData] = useState<PingData | null>(null);
+-  const [loading, setLoading] = useState(false);
++  const [data, setData] = useState<PingData | null>(() =>
++    enabled && access && !access.signal.aborted ? cache.get(`${uuid}:${hours}`)?.data ?? null : null,
++  );
+ 
+   useEffect(() => {
+-    if (!enabled || !uuid) {
++    if (!enabled || !uuid || !access) {
+       setData(null);
+-      setLoading(false);
+       return;
+     }
+ 
+     let cancelled = false;
+-    setData(null);
+-    setLoading(true);
+-
+-    const loadInitial = async () => {
++    const load = async (force: boolean) => {
+       try {
+-        const result = await loadPingData(uuid, hours);
+-        if (!cancelled) setData(result);
+-      } catch {
+-        if (!cancelled) setData(null);
+-      } finally {
+-        if (!cancelled) setLoading(false);
+-      }
+-    };
+-    const refresh = async () => {
+-      try {
+-        const result = await loadPingData(uuid, hours, true);
+-        if (!cancelled) setData(result);
++        const result = await loadPingData(uuid, hours, access, force);
++        if (!cancelled && !access.signal.aborted) setData(result);
+       } catch {
+         // Preserve the most recent successful result during transient failures.
+       }
+     };
+ 
+-    void loadInitial();
++    void load(false);
+     const timer = window.setInterval(() => {
+-      void refresh();
++      if (!document.hidden) void load(true);
+     }, REFRESH_INTERVAL);
+ 
+     return () => {
+       cancelled = true;
+       window.clearInterval(timer);
+     };
+-  }, [uuid, enabled, hours]);
++  }, [uuid, access, enabled, hours]);
+ 
+   const stats = useMemo<NodePingStats>(() => {
+     if (!data) {
+-      const label = loading ? "加载中" : "无采样数据";
++      const label = "无采样数据";
+       return {
+         tasks: [],
+-        latencyDisplay: loading ? "加载中" : "-",
+-        lossDisplay: loading ? "加载中" : "-",
++        latencyDisplay: "—",
++        lossDisplay: "—",
+         latencyBars: emptyBars(label),
+         lossBars: emptyBars(label),
+-        loading,
+       };
+     }
  
      const recordStats = summarizePingRecords(
        data.history.records,
@@ -1494,7 +1820,7 @@ index 9648911..2c6ea6d 100644
      );
      const summaries = new Map(
        recordStats.tasks.map((summary) => [
-@@ -329,8 +339,8 @@ export function useNodePingStats(
+@@ -329,8 +353,8 @@ export function useNodePingStats(
          label,
          name: task.name,
          color,
@@ -1505,7 +1831,7 @@ index 9648911..2c6ea6d 100644
          latencyBars: summary.history.map((point, index) => ({
            key: `latency-${task.id}-${point.time}-${index}`,
            className:
-@@ -355,17 +365,18 @@ export function useNodePingStats(
+@@ -355,17 +379,18 @@ export function useNodePingStats(
          })),
        })
      );
@@ -1529,11 +1855,65 @@ index 9648911..2c6ea6d 100644
          ? `${average(exactLossValues).toFixed(1)}%`
          : "-",
        latencyBars: aggregateHistory.length
+@@ -394,11 +419,9 @@ export function useNodePingStats(
+                 : `${formatTime(point.time)}\n${point.loss.toFixed(1)}%`,
+           }))
+         : emptyBars("无采样数据"),
+-      loading,
+     };
+   }, [
+     data,
+-    loading,
+     selection?.telecom,
+     selection?.mobile,
+     selection?.unicom,
 diff --git a/src/lib/api.ts b/src/lib/api.ts
-index 686fe51..98f713a 100644
+index 686fe51..6f60277 100644
 --- a/src/lib/api.ts
 +++ b/src/lib/api.ts
-@@ -66,7 +66,7 @@ export async function fetchRecentStats(uuid: string): Promise<LiveStatus[]> {
+@@ -24,7 +24,8 @@ let requestId = 0;
+ 
+ async function callRpc<T>(
+   method: string,
+-  params: Record<string, unknown> = {}
++  params: Record<string, unknown> = {},
++  signal?: AbortSignal,
+ ): Promise<T> {
+   const id = ++requestId;
+   const res = await fetch("/api/rpc2", {
+@@ -33,6 +34,7 @@ async function callRpc<T>(
+     body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+     credentials: "same-origin",
+     cache: "no-store",
++    signal,
+   });
+   if (!res.ok) {
+     throw new Error(`请求失败 (${res.status})`);
+@@ -47,17 +49,17 @@ async function callRpc<T>(
+   return payload.result as T;
+ }
+ 
+-export async function fetchPublicInfo(): Promise<PublicInfo> {
+-  return callRpc<PublicInfo>("public:getPublicSettings");
++export async function fetchPublicInfo(signal?: AbortSignal): Promise<PublicInfo> {
++  return callRpc<PublicInfo>("public:getPublicSettings", {}, signal);
+ }
+ 
+-export async function fetchNodes(): Promise<NodeData[]> {
+-  const data = await callRpc<NodeData[]>("public:getNodesInformation");
++export async function fetchNodes(signal?: AbortSignal): Promise<NodeData[]> {
++  const data = await callRpc<NodeData[]>("public:getNodesInformation", {}, signal);
+   return Array.isArray(data) ? data : [];
+ }
+ 
+-export async function fetchMetricDefinitions(): Promise<MetricDefinition[]> {
+-  const data = await callRpc<MetricDefinition[]>("public:listMetricDefinitions");
++export async function fetchMetricDefinitions(signal?: AbortSignal): Promise<MetricDefinition[]> {
++  const data = await callRpc<MetricDefinition[]>("public:listMetricDefinitions", {}, signal);
+   return Array.isArray(data) ? data : [];
+ }
+ 
+@@ -66,7 +68,7 @@ export async function fetchRecentStats(uuid: string): Promise<LiveStatus[]> {
      uuid,
    });
    if (!Array.isArray(data)) return [];
@@ -1542,6 +1922,45 @@ index 686fe51..98f713a 100644
  }
  
  export async function fetchLoadHistory(
+@@ -87,14 +89,16 @@ export async function fetchLoadHistory(
+ 
+ export async function fetchPingHistory(
+   uuid: string,
+-  hours = 24
++  hours = 24,
++  signal?: AbortSignal,
+ ): Promise<PingHistoryResponse> {
+   const data = await callRpc<Partial<PingHistoryResponse> | null>(
+     "public:getPingRecords",
+     {
+       uuid,
+       hours: String(hours),
+-    }
++    },
++    signal,
+   );
+   return {
+     records: Array.isArray(data?.records) ? data.records : [],
+@@ -105,7 +109,8 @@ export async function fetchPingHistory(
+ export async function fetchPingMetricStats(
+   uuid: string,
+   hours = 1,
+-  maxPoints = 6000
++  maxPoints = 6000,
++  signal?: AbortSignal,
+ ): Promise<PingMetricStatsResponse> {
+   const data = await callRpc<Partial<PingMetricStatsResponse> | null>(
+     "public:getPingMetricStats",
+@@ -113,7 +118,8 @@ export async function fetchPingMetricStats(
+       entity_id: uuid,
+       hours,
+       max_points: maxPoints,
+-    }
++    },
++    signal,
+   );
+   return {
+     stats: Array.isArray(data?.stats) ? data.stats : [],
 diff --git a/src/lib/billing.ts b/src/lib/billing.ts
 index 1d264c2..d04479f 100644
 --- a/src/lib/billing.ts
@@ -1639,7 +2058,7 @@ index 2d84dfc..3a9e3d5 100644
      uptime: stats.uptime,
      message: stats.message,
 diff --git a/src/lib/metrics.ts b/src/lib/metrics.ts
-index 8997c3f..319af6d 100644
+index 8997c3f..437e4f6 100644
 --- a/src/lib/metrics.ts
 +++ b/src/lib/metrics.ts
 @@ -30,8 +30,9 @@ export function getTrafficUsed(
@@ -1696,17 +2115,48 @@ index 8997c3f..319af6d 100644
  }
  
  export function calcOverview(
-@@ -91,8 +78,8 @@ export function calcOverview(
+@@ -87,14 +74,27 @@ export function calcOverview(
+   let trafficDown = 0;
+   let speedUp = 0;
+   let speedDown = 0;
++  const measured = { trafficUp: false, trafficDown: false, speedUp: false, speedDown: false };
+ 
    for (const n of nodes) {
-     trafficUp += n.net_total_up || 0;
-     trafficDown += n.net_total_down || 0;
+-    trafficUp += n.net_total_up || 0;
+-    trafficDown += n.net_total_down || 0;
 -    if (n.online) {
 -      online += 1;
+-      speedUp += n.net_out || 0;
+-      speedDown += n.net_in || 0;
++    if (typeof n.net_total_up === "number" && Number.isFinite(n.net_total_up)) {
++      trafficUp += n.net_total_up;
++      measured.trafficUp = true;
++    }
++    if (typeof n.net_total_down === "number" && Number.isFinite(n.net_total_down)) {
++      trafficDown += n.net_total_down;
++      measured.trafficDown = true;
++    }
 +    if (n.online) online += 1;
 +    if (n.online !== false) {
-       speedUp += n.net_out || 0;
-       speedDown += n.net_in || 0;
++      if (typeof n.net_out === "number" && Number.isFinite(n.net_out)) {
++        speedUp += n.net_out;
++        measured.speedUp = true;
++      }
++      if (typeof n.net_in === "number" && Number.isFinite(n.net_in)) {
++        speedDown += n.net_in;
++        measured.speedDown = true;
++      }
      }
+   }
+ 
+@@ -109,6 +109,7 @@ export function calcOverview(
+     trafficTotal: trafficUp + trafficDown,
+     speedUp,
+     speedDown,
++    measured,
+     /** 总价值（付费节点 price 合计，主币种） */
+     totalValue: assets.totalValue,
+     /** 剩余价值 */
 diff --git a/src/lib/ping.ts b/src/lib/ping.ts
 index aded638..e266053 100644
 --- a/src/lib/ping.ts
@@ -2018,15 +2468,20 @@ index d0191df..2e29277 100644
  
  export interface PingTask {
 diff --git a/src/lib/websocket.ts b/src/lib/websocket.ts
-index 41878a7..a2fca17 100644
+index 41878a7..cb75042 100644
 --- a/src/lib/websocket.ts
 +++ b/src/lib/websocket.ts
-@@ -1,19 +1,21 @@
+@@ -1,19 +1,26 @@
  import { convertNodeStatsToLiveStatus } from "./converters";
  import type { LiveStatusMap, NodeStats } from "./types";
  
 -type Listener = (data: LiveStatusMap) => void;
-+type Listener = (data: LiveStatusMap | null, version?: string) => void;
++export interface LiveFrame {
++  data: LiveStatusMap;
++  onlineKnown: boolean;
++}
++
++type Listener = (frame: LiveFrame | null, version?: string) => void;
  
  type LivePayload =
    | {
@@ -2045,7 +2500,7 @@ index 41878a7..a2fca17 100644
      };
  
  /**
-@@ -61,16 +63,22 @@ class LiveWebSocket {
+@@ -61,16 +68,23 @@ class LiveWebSocket {
        };
  
        socket.onmessage = (event) => {
@@ -2055,7 +2510,7 @@ index 41878a7..a2fca17 100644
  
            if (payload.status === "success") {
 -            const online = new Set(payload.data.online);
-+            const online = payload.data.online ? new Set(payload.data.online) : undefined;
++            const online = Array.isArray(payload.data.online) ? new Set(payload.data.online) : undefined;
              const map: LiveStatusMap = {};
              for (const [uuid, stats] of Object.entries(payload.data.data)) {
 -              map[uuid] = convertNodeStatsToLiveStatus(stats, online.has(uuid));
@@ -2065,13 +2520,14 @@ index 41878a7..a2fca17 100644
 +            for (const uuid of online ?? []) {
 +              if (!map[uuid]) map[uuid] = { online: true };
 +            }
-+            this.listeners.forEach((l) => l(map, payload.data.visitor_visibility_version));
++            const frame = { data: map, onlineKnown: online !== undefined };
++            this.listeners.forEach((l) => l(frame, payload.data.visitor_visibility_version));
 +          } else {
 +            this.listeners.forEach((l) => l(null, payload.visitor_visibility_version));
            }
          } catch (error) {
            console.error("[ws] parse error:", error);
-@@ -78,10 +86,13 @@ class LiveWebSocket {
+@@ -78,10 +92,13 @@ class LiveWebSocket {
        };
  
        socket.onclose = () => {
