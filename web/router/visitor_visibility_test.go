@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -30,6 +31,19 @@ import (
 
 type visibilityJSON map[string]any
 
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "komari-router-test-")
+	if err != nil {
+		panic(err)
+	}
+	flags.DatabaseType = flags.DatabaseTypeSQLite
+	flags.DatabaseFile = filepath.Join(dir, "main.db")
+	code := m.Run()
+	_ = dbcore.Close()
+	_ = os.RemoveAll(dir)
+	os.Exit(code)
+}
+
 func checkVisibilityKeys(t *testing.T, value visibilityJSON, present, absent []string) {
 	t.Helper()
 	for _, key := range present {
@@ -46,13 +60,21 @@ func checkVisibilityKeys(t *testing.T, value visibilityJSON, present, absent []s
 
 func TestVisitorVisibilityAcrossPublicTransports(t *testing.T) {
 	dir := t.TempDir()
-	flags.DatabaseType = flags.DatabaseTypeSQLite
-	flags.DatabaseFile = filepath.Join(dir, "main.db")
 	if err := dbcore.Initialize(); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = dbcore.Close() })
 	db := dbcore.GetDBInstance()
+	t.Cleanup(func() {
+		for _, model := range []any{&models.PingTask{}, &models.Session{}, &models.User{}, &models.Client{}} {
+			if err := db.Where("1 = 1").Delete(model).Error; err != nil {
+				t.Errorf("remove router fixtures for %T: %v", model, err)
+			}
+		}
+		keys := []string{visibility.Key, config.PrivateSiteKey, config.SendIpAddrToGuestKey, config.ApiKeyKey, "tempory_share_token", "tempory_share_token_expire_at"}
+		if err := db.Where("key IN ?", keys).Delete(&config.ConfigItem{}).Error; err != nil {
+			t.Errorf("remove router configuration fixtures: %v", err)
+		}
+	})
 	set := func(key string, value any) {
 		t.Helper()
 		if err := config.Set(key, value); err != nil {
