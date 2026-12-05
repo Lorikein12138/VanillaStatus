@@ -1,5 +1,5 @@
 diff --git a/komari-theme.json b/komari-theme.json
-index ef4fe16..76f4d60 100644
+index ef4fe16..793aae9 100644
 --- a/komari-theme.json
 +++ b/komari-theme.json
 @@ -2,7 +2,7 @@
@@ -7,7 +7,7 @@ index ef4fe16..76f4d60 100644
    "short": "Glass",
    "description": "一个轻量的Komari主题。",
 -  "version": "1.2.7",
-+  "version": "1.2.9",
++  "version": "1.2.10",
    "author": "mengying",
    "url": "https://github.com/imengying/Komari-Glass",
    "preview": "dist/preview.png",
@@ -59,7 +59,7 @@ index 37ed787..51040fc 100644
            <HomePage />
          ) : route.name === "instance" ? (
 diff --git a/src/components/NodeCard.tsx b/src/components/NodeCard.tsx
-index 22c9502..bb52462 100644
+index 22c9502..db56fc5 100644
 --- a/src/components/NodeCard.tsx
 +++ b/src/components/NodeCard.tsx
 @@ -9,6 +9,7 @@ import {
@@ -476,7 +476,7 @@ index 22c9502..bb52462 100644
        </div>
        {rows.length ? (
          <div className="flex min-h-0 flex-1 flex-col justify-between gap-1">
-@@ -481,10 +423,6 @@ function PingTaskColumn({
+@@ -481,12 +423,8 @@ function PingTaskColumn({
              </div>
            ))}
          </div>
@@ -485,8 +485,33 @@ index 22c9502..bb52462 100644
 -          正在获取数据
 -        </div>
        ) : (
-         <div className="flex-1" aria-hidden="true" />
+-        <div className="flex-1" aria-hidden="true" />
++        <div className="flex flex-1 items-center justify-center text-[11px] text-muted-foreground">暂无采样</div>
        )}
+     </div>
+   );
+diff --git a/src/components/NodeGrid.tsx b/src/components/NodeGrid.tsx
+index f773754..e6f5aef 100644
+--- a/src/components/NodeGrid.tsx
++++ b/src/components/NodeGrid.tsx
+@@ -4,7 +4,7 @@ import { NodeCard } from "@/components/NodeCard";
+ import { useApp } from "@/contexts/AppProvider";
+ 
+ export function NodeGrid() {
+-  const { nodes, metricRetention, settings, goInstance, error, refresh } = useApp();
++  const { nodes, homepagePingReady, settings, goInstance, error, refresh } = useApp();
+ 
+   if (error) {
+     return (
+@@ -42,7 +42,7 @@ export function NodeGrid() {
+         <NodeCard
+           key={node.uuid}
+           node={node}
+-          pingEnabled={metricRetention.pingHours >= 1}
++          pingEnabled={homepagePingReady}
+           showCarrierPing={settings.showCarrierPing}
+           pingTaskSelection={{
+             telecom: settings.telecomPingTaskName,
 diff --git a/src/components/StatsBar.tsx b/src/components/StatsBar.tsx
 index 75d7710..8f7b176 100644
 --- a/src/components/StatsBar.tsx
@@ -1228,7 +1253,7 @@ index bb327e9..1da2702 100644
          ) : null}
        </div>
 diff --git a/src/contexts/AppProvider.tsx b/src/contexts/AppProvider.tsx
-index ca33e5f..c18cebb 100644
+index ca33e5f..2230c6c 100644
 --- a/src/contexts/AppProvider.tsx
 +++ b/src/contexts/AppProvider.tsx
 @@ -29,11 +29,11 @@ import {
@@ -1245,19 +1270,20 @@ index ca33e5f..c18cebb 100644
    MetricDefinition,
    NodeData,
    PublicInfo,
-@@ -44,6 +44,11 @@ interface AppContextValue {
+@@ -44,6 +44,12 @@ interface AppContextValue {
    loading: boolean;
    error: string | null;
    publicInfo: PublicInfo | null;
 +  allows: (field: string) => boolean;
 +  visibilityEpoch: number;
 +  pingAccess: PingAccess | null;
++  homepagePingReady: boolean;
 +  liveReady: boolean;
 +  onlineKnown: boolean;
    nodes: DisplayNode[];
    metricRetention: MetricRetention;
    overview: ReturnType<typeof calcOverview>;
-@@ -63,6 +68,32 @@ interface MetricRetention {
+@@ -63,6 +69,32 @@ interface MetricRetention {
    pingHours: number;
  }
  
@@ -1290,7 +1316,7 @@ index ca33e5f..c18cebb 100644
  const LOAD_METRIC_KEYS = [
    "cpu.usage",
    "memory.used",
-@@ -78,7 +109,8 @@ function getRetentionHours(
+@@ -78,7 +110,8 @@ function getRetentionHours(
    const byName = new Map(
      definitions.map((definition) => [definition.name, definition.retention_days])
    );
@@ -1300,7 +1326,7 @@ index ca33e5f..c18cebb 100644
  }
  
  function resolveMetricRetention(
-@@ -86,7 +118,7 @@ function resolveMetricRetention(
+@@ -86,7 +119,7 @@ function resolveMetricRetention(
  ): MetricRetention {
    return {
      loadHours: getRetentionHours(definitions, LOAD_METRIC_KEYS),
@@ -1309,7 +1335,7 @@ index ca33e5f..c18cebb 100644
    };
  }
  
-@@ -116,12 +148,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
+@@ -116,12 +149,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
    const [loading, setLoading] = useState(true);
    const [error, setError] = useState<string | null>(null);
    const [publicInfo, setPublicInfo] = useState<PublicInfo | null>(null);
@@ -1322,11 +1348,12 @@ index ca33e5f..c18cebb 100644
 -  });
 +  const [liveFrame, setLiveFrame] = useState<LiveFrame | null>(null);
 +  const [pingAccess, setPingAccess] = useState<PingAccess | null>(null);
++  const [homepagePingReady, setHomepagePingReady] = useState(false);
 +  const [metricRetention, setMetricRetention] = useState<MetricRetention>(EMPTY_RETENTION);
    const [route, setRoute] = useState<Route>({ name: "home" });
    const [appearance, setAppearanceState] = useState<Appearance>("system");
    const [systemDark, setSystemDark] = useState(false);
-@@ -129,6 +160,30 @@ export function AppProvider({ children }: { children: ReactNode }) {
+@@ -129,6 +162,31 @@ export function AppProvider({ children }: { children: ReactNode }) {
      FALLBACK_EXCHANGE_RATES
    );
    const themeSwitchFrame = useRef<number | null>(null);
@@ -1351,13 +1378,14 @@ index ca33e5f..c18cebb 100644
 +    setRawNodes([]);
 +    setLiveFrame(null);
 +    setPingAccess(null);
++    setHomepagePingReady(false);
 +    setMetricRetention(EMPTY_RETENTION);
 +    setVisibilityEpoch((value) => value + 1);
 +  }, []);
  
    const settings = useMemo(
      () => mergeThemeSettings(publicInfo?.theme_settings),
-@@ -165,27 +220,187 @@ export function AppProvider({ children }: { children: ReactNode }) {
+@@ -165,27 +223,190 @@ export function AppProvider({ children }: { children: ReactNode }) {
      }
    }, []);
  
@@ -1468,12 +1496,15 @@ index ca33e5f..c18cebb 100644
 +          retention = nextRetention;
 +          definitionsLoaded = true;
 +
-+          const warmHomepage = home && retention.pingHours >= 1 && (visible("latency") || visible("loss"));
-+          const nodes = warmHomepage ? await nodeRequest : [];
-+          if (signal.aborted) return;
-+          const warming = warmHomepage ? prewarmHomepagePing(nodes.map((node) => node.uuid), access) : undefined;
 +          if (published) setMetricRetention(retention);
-+          await warming;
++          if (retention.pingHours < 1 || !(visible("latency") || visible("loss"))) return;
++          const warming = nodeRequest.then(async (nodes) => {
++            if (signal.aborted) return;
++            await prewarmHomepagePing(nodes.map((node) => node.uuid), access);
++            if (!signal.aborted) setHomepagePingReady(true);
++          });
++          if (home) await warming;
++          else void warming.catch(() => undefined);
 +        }).catch(() => undefined).finally(() => {
 +          metricsRequest = null;
 +        });
@@ -1558,7 +1589,7 @@ index ca33e5f..c18cebb 100644
  
    // bootstrap
    useEffect(() => {
-@@ -241,18 +456,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
+@@ -241,18 +462,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
      };
    }, []);
  
@@ -1577,7 +1608,7 @@ index ca33e5f..c18cebb 100644
    // apply dark class + background
    useEffect(() => {
      const root = document.documentElement;
-@@ -277,8 +480,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
+@@ -277,8 +486,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
    // Komari's admin node list stores its drag-and-drop order in `weight`.
    const nodes = useMemo(
      () =>
@@ -1589,20 +1620,21 @@ index ca33e5f..c18cebb 100644
    );
  
    const overview = useMemo(
-@@ -331,6 +535,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
+@@ -331,6 +541,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
      loading,
      error,
      publicInfo,
 +    allows,
 +    visibilityEpoch,
 +    pingAccess,
++    homepagePingReady,
 +    liveReady: liveFrame !== null,
 +    onlineKnown: liveFrame?.onlineKnown === true,
      nodes,
      metricRetention,
      overview,
 diff --git a/src/hooks/useNodePingStats.ts b/src/hooks/useNodePingStats.ts
-index 9648911..0f036e5 100644
+index 9648911..3c5f8df 100644
 --- a/src/hooks/useNodePingStats.ts
 +++ b/src/hooks/useNodePingStats.ts
 @@ -41,7 +41,11 @@ interface NodePingStats {
@@ -1731,7 +1763,7 @@ index 9648911..0f036e5 100644
  function latencyClass(ms: number): string {
    if (ms <= 60) return "bg-signal-1";
    if (ms <= 100) return "bg-signal-2";
-@@ -199,70 +234,59 @@ function average(values: number[]): number {
+@@ -199,70 +234,60 @@ function average(values: number[]): number {
  
  export function useNodePingStats(
    uuid: string,
@@ -1744,9 +1776,10 @@ index 9648911..0f036e5 100644
  ): NodePingStats {
 -  const [data, setData] = useState<PingData | null>(null);
 -  const [loading, setLoading] = useState(false);
-+  const [data, setData] = useState<PingData | null>(() =>
-+    enabled && access && !access.signal.aborted ? cache.get(`${uuid}:${hours}`)?.data ?? null : null,
-+  );
++  const [refreshedData, setData] = useState<PingData | null>(null);
++  const data = enabled && access && !access.signal.aborted
++    ? refreshedData ?? cache.get(`${uuid}:${hours}`)?.data ?? null
++    : null;
  
    useEffect(() => {
 -    if (!enabled || !uuid) {
@@ -1820,7 +1853,7 @@ index 9648911..0f036e5 100644
      );
      const summaries = new Map(
        recordStats.tasks.map((summary) => [
-@@ -329,8 +353,8 @@ export function useNodePingStats(
+@@ -329,8 +354,8 @@ export function useNodePingStats(
          label,
          name: task.name,
          color,
@@ -1831,7 +1864,7 @@ index 9648911..0f036e5 100644
          latencyBars: summary.history.map((point, index) => ({
            key: `latency-${task.id}-${point.time}-${index}`,
            className:
-@@ -355,17 +379,18 @@ export function useNodePingStats(
+@@ -355,17 +380,18 @@ export function useNodePingStats(
          })),
        })
      );
@@ -1855,7 +1888,7 @@ index 9648911..0f036e5 100644
          ? `${average(exactLossValues).toFixed(1)}%`
          : "-",
        latencyBars: aggregateHistory.length
-@@ -394,11 +419,9 @@ export function useNodePingStats(
+@@ -394,11 +420,9 @@ export function useNodePingStats(
                  : `${formatTime(point.time)}\n${point.loss.toFixed(1)}%`,
            }))
          : emptyBars("无采样数据"),
