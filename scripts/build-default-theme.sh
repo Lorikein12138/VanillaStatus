@@ -10,6 +10,8 @@ trap 'rm -rf -- "$build_dir"' EXIT
 git -C "$build_dir" init --quiet
 git -C "$build_dir" fetch --quiet --depth=1 https://github.com/komari-monitor/komari-web.git "$frontend_commit"
 git -C "$build_dir" checkout --quiet --detach FETCH_HEAD
+git -C "$build_dir" apply --check "$project_dir/frontend/default-theme.patch"
+git -C "$build_dir" apply "$project_dir/frontend/default-theme.patch"
 (
   cd "$build_dir"
   npm ci

@@ -1,0 +1,2089 @@
+diff --git a/komari-theme.json b/komari-theme.json
+index ef4fe16..ab5584e 100644
+--- a/komari-theme.json
++++ b/komari-theme.json
+@@ -2,7 +2,7 @@
+   "name": "Komari Glass",
+   "short": "Glass",
+   "description": "一个轻量的Komari主题。",
+-  "version": "1.2.7",
++  "version": "1.2.8",
+   "author": "mengying",
+   "url": "https://github.com/imengying/Komari-Glass",
+   "preview": "dist/preview.png",
+@@ -84,7 +84,7 @@
+         "type": "switch",
+         "default": false,
+         "help": {
+-          "zh-CN": "开启后分别显示电信、移动、联通延迟与丢包；关闭时显示平均延迟与丢包。",
++          "zh-CN": "开启后分别显示电信、联通、移动延迟与丢包；关闭时显示平均延迟与丢包。",
+           "en": "Show carrier-specific latency and loss; when disabled, show aggregate latency and loss."
+         }
+       },
+diff --git a/scripts/package-theme.ts b/scripts/package-theme.ts
+index d6fb96f..e03c84c 100644
+--- a/scripts/package-theme.ts
++++ b/scripts/package-theme.ts
+@@ -107,6 +107,7 @@ async function main() {
+ 
+     archive.pipe(output);
+     archive.file(themeJsonPath, { name: "komari-theme.json" });
++    archive.file(resolve(root, "LICENSE"), { name: "LICENSE" });
+     if (existsSync(previewPath)) {
+       archive.file(previewPath, { name: "preview.png" });
+       if (!existsSync(resolve(distDir, "preview.png"))) {
+diff --git a/src/components/AppShell.tsx b/src/components/AppShell.tsx
+index 37ed787..51040fc 100644
+--- a/src/components/AppShell.tsx
++++ b/src/components/AppShell.tsx
+@@ -8,14 +8,18 @@ import { Loading } from "@/components/Loading";
+ import { useApp } from "@/contexts/AppProvider";
+ 
+ export function AppShell() {
+-  const { loading, route, goHome } = useApp();
++  const { loading, route, goHome, publicInfo, visibilityEpoch } = useApp();
+ 
+   return (
+     <div className="relative z-[2] flex min-h-dvh flex-col">
+       <Header />
+-      <main className="mx-auto w-full max-w-[1440px] flex-1 px-4 pb-6 pt-4 sm:px-6 sm:pt-5 lg:px-8">
+-        {loading && route.name === "home" ? (
++      <main key={visibilityEpoch} className="mx-auto w-full max-w-[1440px] flex-1 px-4 pb-6 pt-4 sm:px-6 sm:pt-5 lg:px-8">
++        {loading ? (
+           <Loading />
++        ) : publicInfo?.visitor_access === false ? (
++          <div className="glass-panel mx-auto max-w-md rounded-lg p-8 text-center">
++            <a href="/admin" className="btn-primary">登录查看监控</a>
++          </div>
+         ) : route.name === "home" ? (
+           <HomePage />
+         ) : route.name === "instance" ? (
+diff --git a/src/components/NodeCard.tsx b/src/components/NodeCard.tsx
+index 22c9502..718ff13 100644
+--- a/src/components/NodeCard.tsx
++++ b/src/components/NodeCard.tsx
+@@ -9,6 +9,7 @@ import {
+   Download,
+   Upload,
+ } from "lucide-react";
++import { useApp } from "@/contexts/AppProvider";
+ import { Flag } from "@/components/Flag";
+ import { ProgressBar } from "@/components/ProgressBar";
+ import {
+@@ -17,8 +18,9 @@ import {
+   type PingTaskSelection,
+ } from "@/hooks/useNodePingStats";
+ import {
++  formatBillingCycle,
+   formatCurrencyValue,
+-  formatPriceWithCycle,
++  formatPrice,
+   getDaysUntilExpired,
+   getExpireStatus,
+   getRemainingValue,
+@@ -55,55 +57,45 @@ export function NodeCard({
+   pingTaskSelection: PingTaskSelection;
+   onClick: () => void;
+ }) {
+-  const memPct = safeDiv(node.ram, node.mem_total);
+-  const diskPct = safeDiv(node.disk, node.disk_total);
+-  const trafficPct = getTrafficUsedPercentage(node);
+-  const trafficUsed = getTrafficUsed(
+-    node.net_total_up,
+-    node.net_total_down,
+-    node.traffic_limit_type
+-  );
++  const { allows } = useApp();
++  const offline = allows("online") && node.online === false;
++  const memPct = node.ram !== undefined && node.mem_total > 0 ? safeDiv(node.ram, node.mem_total) : undefined;
++  const diskPct = node.disk !== undefined && node.disk_total > 0 ? safeDiv(node.disk, node.disk_total) : undefined;
++  const trafficPct = allows("traffic_ratio") ? getTrafficUsedPercentage(node) : undefined;
++  const trafficUsed = trafficPct !== undefined
++    ? getTrafficUsed(node.net_total_up ?? 0, node.net_total_down ?? 0, node.traffic_limit_type)
++    : undefined;
+   const limited = hasTrafficLimit(node);
+-  const paid = isPaidPrice(node.price);
+-  const free = node.price === -1;
++  const paid = allows("price") && isPaidPrice(node.price);
++  const free = allows("price") && node.price === -1;
+   const expireStatus = getExpireStatus(node.expired_at);
+   const remainingDays = getDaysUntilExpired(node.expired_at);
+-  const remainingValue = paid
+-    ? getRemainingValue(node.price, node.billing_cycle, node.expired_at)
+-    : 0;
+-  const tags = parseNodeTags(node.tags);
+-  const ping = useNodePingStats(
+-    node.uuid,
+-    pingEnabled,
+-    1,
+-    showCarrierPing ? pingTaskSelection : null
+-  );
++  const tags = allows("tags") ? parseNodeTags(node.tags) : [];
++  const latency = allows("latency");
++  const loss = allows("loss");
++  const ping = useNodePingStats(node.uuid, pingEnabled && (latency || loss), 1, showCarrierPing ? pingTaskSelection : null, loss);
+   const offlineTime = formatOfflineTime(node.updated_at_live || node.updated_at);
+-  const trafficValueClassName = limited
+-    ? trafficPct >= 95
+-      ? "text-destructive"
+-      : trafficPct >= 60
+-        ? "text-warning"
+-        : "text-success"
++  const trafficValueClassName = limited && trafficPct !== undefined
++    ? trafficPct >= 95 ? "text-destructive" : trafficPct >= 60 ? "text-warning" : "text-success"
+     : "text-muted-foreground";
+-
+-  const priceText = paid
+-    ? formatPriceWithCycle(node.price, node.billing_cycle, node.currency || "¥")
+-    : free
+-      ? "免费"
+-      : "";
+-
+-  const remainingText = free
+-    ? "长期"
+-    : paid
+-      ? expireStatus === "expired"
+-        ? "已过期"
+-        : expireStatus === "long_term"
+-          ? "长期"
+-          : expireStatus === "unknown"
+-            ? "未设置"
+-            : `${remainingDays} 天`
+-      : "";
++  const currency = allows("currency") ? node.currency?.trim() : "";
++  const cycle = node.billing_cycle;
++  const cycleText = allows("billing_cycle") && Number.isFinite(cycle) && (cycle > 0 || cycle === -1)
++    ? formatBillingCycle(cycle)
++    : "";
++  const priceText = paid ? (currency ? formatPrice(node.price, currency) : String(node.price)) : free ? "免费" : "";
++  const billingText = paid && cycleText
++    ? `${priceText} / ${cycleText}`
++    : [priceText, !paid && currency, cycleText && `计费周期 ${cycleText}`].filter(Boolean).join(" · ");
++  const expiryText = allows("expired_at") && node.expired_at ? new Date(node.expired_at).toLocaleDateString() : "";
++  const remainingText = node.expired_at
++    ? expireStatus === "expired" ? "已过期" : expireStatus === "long_term" ? "长期" : remainingDays + " 天"
++    : "未设置";
++  const showRemainingDays = allows("remaining_days") && (paid || free || node.expired_at != null);
++  const showRemainingValue = allows("remaining_value") && (paid || free);
++  const showRates = allows("net_up") || allows("net_down");
++  const showTotals = allows("net_total_up") || allows("net_total_down");
++  const showLoad = allows("load") && node.load !== undefined && node.load5 !== undefined && node.load15 !== undefined;
+ 
+   const onKeyDown = (event: React.KeyboardEvent) => {
+     if (event.key === "Enter" || event.key === " ") {
+@@ -122,11 +114,11 @@ export function NodeCard({
+       className={cn(
+         "node-card glass-panel relative flex w-full min-w-0 self-start cursor-pointer flex-col overflow-hidden rounded-xl",
+         "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50",
+-        !node.online && "node-card-offline"
++        offline && "node-card-offline"
+       )}
+     >
+       <header className="flex min-h-11 shrink-0 items-center gap-2 px-4 py-3">
+-        <span className="relative flex size-2.5 shrink-0" aria-hidden="true">
++        {allows("online") && node.online !== undefined && <span className="relative flex size-2.5 shrink-0" aria-hidden="true">
+           <span
+             className={cn(
+               "absolute inset-0 rounded-full",
+@@ -138,7 +130,7 @@ export function NodeCard({
+           ) : (
+             <span className="absolute inset-0 animate-ping rounded-full bg-destructive opacity-45" />
+           )}
+-        </span>
++        </span>}
+         <h2 className="min-w-0 flex-1 truncate text-sm font-bold">
+           {node.name}
+         </h2>
+@@ -152,7 +144,7 @@ export function NodeCard({
+             </AlertTriangle>
+           ) : null}
+           {/* eslint-disable-next-line @next/next/no-img-element */}
+-          <img
++          {allows("os") && node.os && <img
+             src={getOSImage(node.os)}
+             alt={getOSName(node.os)}
+             title={getOSName(node.os)}
+@@ -161,122 +153,75 @@ export function NodeCard({
+             onError={(event) => {
+               event.currentTarget.style.display = "none";
+             }}
+-          />
+-          <Flag region={node.region} size={19} />
++          />}
++          {allows("region") && <Flag region={node.region} size={19} />}
+         </div>
+       </header>
+ 
+       <div className="relative flex flex-1 flex-col justify-between gap-3.5 px-4 pb-4">
+-        <div className="-mt-1 flex h-[19px] items-center gap-1.5 overflow-hidden">
+-          <span className="chip-pill shrink-0">
+-            在线 {getUptimeDays(node.uptime)} 天
+-          </span>
+-          {priceText ? (
+-            <span
+-              className="chip-pill ml-auto min-w-0 truncate text-right"
+-              title={priceText}
+-            >
+-              {priceText}
+-            </span>
+-          ) : null}
+-        </div>
+-
+-        <div className="grid grid-cols-2 gap-x-4 gap-y-3">
+-          <Metric
+-            label="CPU"
+-            value={`${node.cpu.toFixed(1)}%`}
+-            percent={node.cpu}
+-            sub={`${node.load.toFixed(2)}, ${node.load5.toFixed(2)}, ${node.load15.toFixed(2)}`}
+-            muted={!node.online}
+-          />
+-          <Metric
+-            label="内存"
+-            value={`${memPct.toFixed(1)}%`}
+-            percent={memPct}
+-            sub={`${formatBytes(node.ram)} / ${formatBytes(node.mem_total)}`}
+-            muted={!node.online}
+-          />
+-          <Metric
+-            label="硬盘"
+-            value={`${diskPct.toFixed(1)}%`}
+-            percent={diskPct}
+-            sub={`${formatBytes(node.disk)} / ${formatBytes(node.disk_total)}`}
+-            muted={!node.online}
+-          />
+-          <Metric
+-            label="流量"
+-            value={limited ? `${trafficPct.toFixed(1)}%` : "∞"}
+-            percent={limited ? trafficPct : 0}
+-            sub={`${formatBytes(trafficUsed)} / ${limited ? formatBytes(node.traffic_limit) : "∞"}`}
+-            forceStatus={limited ? getTrafficStatus(trafficPct) : "success"}
+-            valueClassName={trafficValueClassName}
+-            subClassName={
+-              limited && trafficPct >= 95 ? "text-destructive" : undefined
+-            }
+-            muted={!node.online}
+-          />
+-        </div>
+-
+-        <div className="grid grid-cols-3 gap-1.5">
+-          <DataPanel label="实时速率">
+-            <CompactLine icon={<ChevronUp />} className="text-success">
+-              {formatBytesPerSecond(node.net_out)}
+-            </CompactLine>
+-            <CompactLine icon={<ChevronDown />} className="text-info">
+-              {formatBytesPerSecond(node.net_in)}
+-            </CompactLine>
+-          </DataPanel>
++        {((allows("uptime") && node.uptime !== undefined) || billingText) && (
++          <div className="-mt-1 flex h-[19px] items-center gap-1.5 overflow-hidden">
++            {allows("uptime") && node.uptime !== undefined && <span className="chip-pill shrink-0">在线 {getUptimeDays(node.uptime)} 天</span>}
++            {billingText && <span className="chip-pill ml-auto min-w-0 truncate text-right" title={billingText}>{billingText}</span>}
++          </div>
++        )}
+ 
+-          <DataPanel label="累计流量">
+-            <CompactLine icon={<Upload />}>
+-              {formatBytes(node.net_total_up)}
+-            </CompactLine>
+-            <CompactLine icon={<Download />}>
+-              {formatBytes(node.net_total_down)}
+-            </CompactLine>
+-          </DataPanel>
++        {(allows("cpu") || allows("load") || allows("memory") || allows("disk") || allows("traffic_limit")) && (
++          <div className="grid grid-cols-2 gap-x-4 gap-y-3">
++            {allows("cpu") && <Metric label="CPU" value={node.cpu === undefined ? "—" : node.cpu.toFixed(1) + "%"}
++              percent={node.cpu} sub={showLoad ? [node.load, node.load5, node.load15].map((n) => n?.toFixed(2)).join(", ") : undefined} muted={offline} />}
++            {!allows("cpu") && allows("load") && <Metric label="负载"
++              value={showLoad ? [node.load, node.load5, node.load15].map((n) => n?.toFixed(2)).join(", ") : "—"} muted={offline} />}
++            {allows("memory") && <Metric label="内存"
++              value={memPct !== undefined ? memPct.toFixed(1) + "%" : node.ram !== undefined ? formatBytes(node.ram) : "—"}
++              percent={memPct} sub={memPct !== undefined && node.ram !== undefined ? formatBytes(node.ram) + " / " + formatBytes(node.mem_total) : undefined} muted={offline} />}
++            {allows("disk") && <Metric label="硬盘"
++              value={diskPct !== undefined ? diskPct.toFixed(1) + "%" : node.disk !== undefined ? formatBytes(node.disk) : "—"}
++              percent={diskPct} sub={diskPct !== undefined && node.disk !== undefined ? formatBytes(node.disk) + " / " + formatBytes(node.disk_total) : undefined} muted={offline} />}
++            {allows("traffic_limit") && node.traffic_limit !== undefined && <Metric label="流量限额"
++              value={trafficPct !== undefined && limited ? trafficPct.toFixed(1) + "%" : limited ? formatBytes(node.traffic_limit) : "∞"}
++              percent={trafficPct} sub={trafficUsed !== undefined ? formatBytes(trafficUsed) + " / " + (limited ? formatBytes(node.traffic_limit) : "∞") : undefined}
++              forceStatus={trafficPct !== undefined && limited ? getTrafficStatus(trafficPct) : undefined}
++              valueClassName={trafficValueClassName} muted={offline} />}
++          </div>
++        )}
+ 
+-          <DataPanel label="剩余周期">
+-            {paid || free ? (
+-              <>
+-                <CompactLine icon={<CalendarDays />}>
+-                  {remainingText}
+-                </CompactLine>
+-                <CompactLine icon={<Coins />}>
+-                  {free
+-                    ? "免费"
+-                    : formatCurrencyValue(
+-                        remainingValue,
+-                        node.currency || "¥"
+-                      )}
+-                </CompactLine>
+-              </>
+-            ) : null}
+-          </DataPanel>
+-        </div>
++        {(showRates || showTotals || showRemainingDays || showRemainingValue || expiryText) && (
++          <div className="grid grid-cols-3 gap-1.5">
++            {showRates && <DataPanel label="实时速率">
++              {allows("net_up") && <CompactLine icon={<ChevronUp />} className="text-success">
++                {node.net_out === undefined ? "—" : formatBytesPerSecond(node.net_out)}
++              </CompactLine>}
++              {allows("net_down") && <CompactLine icon={<ChevronDown />} className="text-info">
++                {node.net_in === undefined ? "—" : formatBytesPerSecond(node.net_in)}
++              </CompactLine>}
++            </DataPanel>}
++            {showTotals && <DataPanel label="累计流量">
++              {allows("net_total_up") && <CompactLine icon={<Upload />}>
++                {node.net_total_up === undefined ? "—" : formatBytes(node.net_total_up)}
++              </CompactLine>}
++              {allows("net_total_down") && <CompactLine icon={<Download />}>
++                {node.net_total_down === undefined ? "—" : formatBytes(node.net_total_down)}
++              </CompactLine>}
++            </DataPanel>}
++            {(showRemainingDays || showRemainingValue || expiryText) && <DataPanel label={showRemainingDays || showRemainingValue ? "剩余周期" : "到期日期"}>
++              {expiryText && !showRemainingDays && <CompactLine icon={<CalendarDays />}>{expiryText}</CompactLine>}
++              {showRemainingDays && <CompactLine icon={<CalendarDays />}>{remainingText}</CompactLine>}
++              {showRemainingValue && <CompactLine icon={<Coins />}>
++                {free ? "免费" : formatCurrencyValue(getRemainingValue(node.price, node.billing_cycle, node.expired_at), node.currency)}
++              </CompactLine>}
++            </DataPanel>}
++          </div>
++        )}
+ 
+-        {showCarrierPing ? (
+-          <PingTaskPanels
+-            rows={ping.tasks}
+-            loading={ping.loading}
+-            dimmed={!node.online}
+-          />
++        {pingEnabled && (latency || loss) && (showCarrierPing ? (
++          <PingTaskPanels rows={ping.tasks} loading={ping.loading} dimmed={offline} latency={latency} loss={loss} />
+         ) : (
+           <div className="grid grid-cols-2 gap-1.5">
+-            <PingPanel
+-              label="延迟"
+-              value={ping.latencyDisplay}
+-              bars={ping.latencyBars}
+-              dimmed={!node.online}
+-            />
+-            <PingPanel
+-              label="丢包"
+-              value={ping.lossDisplay}
+-              bars={ping.lossBars}
+-              dimmed={!node.online}
+-            />
++            {latency && <PingPanel label="延迟" value={ping.latencyDisplay} bars={ping.latencyBars} dimmed={offline} />}
++            {loss && <PingPanel label="丢包" value={ping.lossDisplay} bars={ping.lossBars} dimmed={offline} />}
+           </div>
+-        )}
++        ))}
+ 
+         {tags.length > 0 ? (
+           <div className="flex flex-wrap items-center gap-1">
+@@ -292,7 +237,7 @@ export function NodeCard({
+           </div>
+         ) : null}
+ 
+-        {!node.online ? (
++        {offline ? (
+           <div className="node-offline-overlay absolute inset-0 z-20 flex flex-col items-center justify-center rounded-b-xl">
+             <span className="text-sm font-semibold text-destructive">离线</span>
+             <span className="mt-1 text-[11px] text-muted-foreground">
+@@ -317,8 +262,8 @@ function Metric({
+ }: {
+   label: string;
+   value: string;
+-  percent: number;
+-  sub: string;
++  percent?: number;
++  sub?: string;
+   forceStatus?: ReturnType<typeof getStatus>;
+   valueClassName?: string;
+   subClassName?: string;
+@@ -332,20 +277,20 @@ function Metric({
+           {value}
+         </span>
+       </div>
+-      <ProgressBar
++      {percent !== undefined && <ProgressBar
+         percentage={percent}
+         status={forceStatus ?? getStatus(percent)}
+         height={4}
+         duration={300}
+-      />
+-      <span
++      />}
++      {sub && <span
+         className={cn(
+           "truncate text-[11px] tabular-nums text-muted-foreground",
+           subClassName
+         )}
+       >
+         {sub}
+-      </span>
++      </span>}
+     </div>
+   );
+ }
+@@ -426,15 +371,19 @@ function PingTaskPanels({
+   rows,
+   loading,
+   dimmed,
++  latency,
++  loss,
+ }: {
+   rows: NodePingTaskRow[];
+   loading: boolean;
+   dimmed?: boolean;
++  latency: boolean;
++  loss: boolean;
+ }) {
+   return (
+     <div className={cn("grid grid-cols-2 gap-1.5", dimmed && "blur-xs opacity-50")}>
+-      <PingTaskColumn title="延迟" rows={rows} loading={loading} kind="latency" />
+-      <PingTaskColumn title="丢包" rows={rows} loading={loading} kind="loss" />
++      {latency && <PingTaskColumn title="延迟" rows={rows} loading={loading} kind="latency" />}
++      {loss && <PingTaskColumn title="丢包" rows={rows} loading={loading} kind="loss" />}
+     </div>
+   );
+ }
+diff --git a/src/components/StatsBar.tsx b/src/components/StatsBar.tsx
+index 75d7710..519d88c 100644
+--- a/src/components/StatsBar.tsx
++++ b/src/components/StatsBar.tsx
+@@ -61,13 +61,13 @@ function StatItem({
+ }
+ 
+ export function StatsBar() {
+-  const { overview, settings } = useApp();
++  const { overview, settings, allows } = useApp();
+   if (!settings.showStatsBar) return null;
+ 
+   const traffic = formatBytesSplit(overview.trafficTotal);
+   const items: React.ReactNode[] = [];
+ 
+-  if (settings.showOnline) {
++  if (settings.showOnline && allows("online")) {
+     items.push(
+       <StatItem
+         key="online"
+@@ -86,63 +86,71 @@ export function StatsBar() {
+     );
+   }
+ 
+-  if (settings.showAssets) {
++  if (settings.showAssets && (allows("total_value") || allows("remaining_value") || allows("billing_node_count"))) {
++    const showTotal = allows("total_value");
++    const showRemaining = allows("remaining_value");
+     items.push(
+       <StatItem
+         key="assets"
+         icon={<WalletCards className="size-4" />}
+-        label="在线资产"
+-        value={formatCurrencyValue(overview.totalValue, overview.currency)}
++        label={showTotal ? "在线资产" : showRemaining ? "剩余价值" : "计费节点"}
++        value={showTotal || showRemaining
++          ? formatCurrencyValue(showTotal ? overview.totalValue : overview.remainingValue, overview.currency)
++          : String(overview.paidCount)}
+       >
+-        <span className="truncate">
++        {showTotal && showRemaining && <span className="truncate">
+           剩余 {formatCurrencyValue(overview.remainingValue, overview.currency)}
+-        </span>
+-        <span className="shrink-0">{overview.paidCount} 台计费</span>
++        </span>}
++        {allows("billing_node_count") && (showTotal || showRemaining) && <span className="shrink-0">{overview.paidCount} 台计费</span>}
+       </StatItem>
+     );
+   }
+ 
+-  if (settings.showTraffic) {
++  const trafficUp = allows("net_total_up");
++  const trafficDown = allows("net_total_down");
++  if (settings.showTraffic && (trafficUp || trafficDown)) {
+     items.push(
+       <StatItem
+         key="traffic"
+         icon={<Database className="size-4" />}
+-        label="累计流量"
+-        value={traffic.value}
+-        unit={traffic.unit}
++        label={trafficUp && trafficDown ? "累计流量" : trafficUp ? "累计上传" : "累计下载"}
++        value={trafficUp && trafficDown ? traffic.value : formatBytes(trafficUp ? overview.trafficUp : overview.trafficDown)}
++        unit={trafficUp && trafficDown ? traffic.unit : undefined}
+       >
+-        <span className="inline-flex shrink-0 items-center gap-1 text-success">
++        {trafficUp && trafficDown && <span className="inline-flex shrink-0 items-center gap-1 text-success">
+           <span>上传</span>
+           {formatBytes(overview.trafficUp)}
+-        </span>
+-        <span className="inline-flex min-w-0 items-center gap-1 text-info">
++        </span>}
++        {trafficUp && trafficDown && <span className="inline-flex min-w-0 items-center gap-1 text-info">
+           <span className="shrink-0">下载</span>
+           <span className="truncate">{formatBytes(overview.trafficDown)}</span>
+-        </span>
++        </span>}
+       </StatItem>
+     );
+   }
+ 
+-  if (settings.showSpeed) {
++  const speedUp = allows("net_up");
++  const speedDown = allows("net_down");
++  if (settings.showSpeed && (speedUp || speedDown)) {
+     items.push(
+       <StatItem
+         key="speed"
+         icon={<Activity className="size-4" />}
+-        label="实时网速"
+-        value={formatBytesPerSecond(overview.speedUp + overview.speedDown)}
++        label={speedUp && speedDown ? "实时网速" : speedUp ? "实时上传" : "实时下载"}
++        value={formatBytesPerSecond(speedUp && speedDown ? overview.speedUp + overview.speedDown : speedUp ? overview.speedUp : overview.speedDown)}
+       >
+-        <span className="inline-flex min-w-0 items-center gap-1 text-success">
++        {speedUp && speedDown && <span className="inline-flex min-w-0 items-center gap-1 text-success">
+           <ArrowUp className="size-3 shrink-0" />
+           <span className="truncate">
+             {formatBytesPerSecond(overview.speedUp)}
+           </span>
+-        </span>
+-        <span className="inline-flex min-w-0 items-center gap-1 text-info">
++        </span>}
++        {speedUp && speedDown && <span className="inline-flex min-w-0 items-center gap-1 text-info">
+           <ArrowDown className="size-3 shrink-0" />
+           <span className="truncate">
+             {formatBytesPerSecond(overview.speedDown)}
+           </span>
+-        </span>
++        </span>}
+       </StatItem>
+     );
+   }
+diff --git a/src/components/instance/InstanceInfo.tsx b/src/components/instance/InstanceInfo.tsx
+index c92f997..259bfe1 100644
+--- a/src/components/instance/InstanceInfo.tsx
++++ b/src/components/instance/InstanceInfo.tsx
+@@ -8,6 +8,7 @@ import {
+   ServerCog,
+ } from "lucide-react";
+ import { cn } from "@/lib/cn";
++import { useApp } from "@/contexts/AppProvider";
+ import { formatUptime } from "@/lib/format";
+ import type { DisplayNode } from "@/lib/types";
+ 
+@@ -58,21 +59,31 @@ function InfoGroup({
+ }
+ 
+ export function InstanceInfo({ node }: { node: DisplayNode }) {
++  const { allows } = useApp();
++  const hardware = allows("hardware");
++  const arch = allows("arch");
++  const os = allows("os");
++  const uptime = allows("uptime");
++  const process = allows("process");
++  const connections = allows("connections");
++  const totalConnections = node.connections !== undefined && node.connections_udp !== undefined
++    ? node.connections + node.connections_udp
++    : undefined;
+   return (
+     <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+-      <InfoGroup title="硬件信息" icon={<Cpu />}>
++      {(hardware || arch) && <InfoGroup title="硬件信息" icon={<Cpu />}>
+         <div className="detail-info-grid grid gap-x-4">
+-          <InfoItem
++          {hardware && <InfoItem
+             label="处理器"
+             icon={<Cpu />}
+             value={`${node.cpu_name || "--"} (x${node.cpu_cores || 0})`}
+-          />
+-          <InfoItem
++          />}
++          {arch && <InfoItem
+             label="架构"
+             icon={<Box />}
+             value={node.arch || "--"}
+-          />
+-          <InfoItem
++          />}
++          {hardware && <InfoItem
+             label="图形设备"
+             icon={<Cpu />}
+             value={
+@@ -81,48 +92,45 @@ export function InstanceInfo({ node }: { node: DisplayNode }) {
+                 : node.gpu_name
+             }
+             className="border-t border-border"
+-          />
+-          <InfoItem
++          />}
++          {hardware && <InfoItem
+             label="虚拟化"
+             icon={<ServerCog />}
+             value={node.virtualization || "--"}
+             className="border-t border-border"
+-          />
++          />}
+         </div>
+-      </InfoGroup>
++      </InfoGroup>}
+ 
+-      <InfoGroup title="系统信息" icon={<ServerCog />}>
++      {(os || uptime || process || connections) && <InfoGroup title="系统信息" icon={<ServerCog />}>
+         <div className="detail-info-grid grid gap-x-4">
+-          <InfoItem
++          {os && <InfoItem
+             label="操作系统"
+             icon={<ServerCog />}
+             value={node.os || "--"}
+-          />
+-          <InfoItem
++          />}
++          {uptime && <InfoItem
+             label="运行时间"
+             icon={<Radio />}
+-            value={node.online ? formatUptime(node.uptime) : "--"}
+-          />
+-          <InfoItem
++            value={node.uptime !== undefined ? formatUptime(node.uptime) : "—"}
++          />}
++          {os && <InfoItem
+             label="内核版本"
+             icon={<Cpu />}
+             value={node.kernel_version || "--"}
+             className="border-t border-border"
+-          />
+-          <InfoItem
+-            label="进程 / 连接"
++          />}
++          {process && <InfoItem label="进程" icon={<Network />} value={node.process ?? "—"} className="border-t border-border" />}
++          {connections && <InfoItem
++            label="连接"
+             icon={<Network />}
+-            value={
+-              node.online
+-                ? `${node.process} / ${node.connections + node.connections_udp}`
+-                : "--"
+-            }
++            value={totalConnections ?? "—"}
+             className="border-t border-border"
+-          />
++          />}
+         </div>
+-      </InfoGroup>
++      </InfoGroup>}
+ 
+-      {node.public_remark ? (
++      {allows("public_remark") && node.public_remark ? (
+         <section className="glass-panel rounded-lg p-4 lg:col-span-2">
+           <h2 className="mb-2 text-sm font-semibold">公开备注</h2>
+           <p className="whitespace-pre-wrap break-words text-sm leading-6 text-muted-foreground">
+diff --git a/src/components/instance/InstancePage.tsx b/src/components/instance/InstancePage.tsx
+index 49b657b..97dff37 100644
+--- a/src/components/instance/InstancePage.tsx
++++ b/src/components/instance/InstancePage.tsx
+@@ -27,7 +27,7 @@ const LOAD_RANGES = [
+ ];
+ 
+ export function InstancePage({ uuid }: { uuid: string }) {
+-  const { nodes, loading, metricRetention, goHome } = useApp();
++  const { nodes, loading, metricRetention, goHome, allows } = useApp();
+   const node = useMemo(
+     () => nodes.find((item) => item.uuid === uuid) || null,
+     [nodes, uuid]
+@@ -38,7 +38,9 @@ export function InstancePage({ uuid }: { uuid: string }) {
+ 
+   const maxLoad = metricRetention.loadHours;
+   const maxPing = metricRetention.pingHours;
+-  const pingEnabled = maxPing >= 1;
++  const pingEnabled = maxPing >= 1 && (allows("latency") || allows("loss"));
++  const loadEnabled = ["cpu", "memory", "disk", "net_up", "net_down"].some(allows);
++  const activeChart = !loadEnabled && pingEnabled ? "ping" : chartType;
+   const loadRanges = LOAD_RANGES.filter(
+     (range) => range.hours === 0 || range.hours <= maxLoad
+   );
+@@ -66,7 +68,7 @@ export function InstancePage({ uuid }: { uuid: string }) {
+     );
+   }
+ 
+-  const tags = parseNodeTags(node.tags);
++  const tags = allows("tags") ? parseNodeTags(node.tags) : [];
+ 
+   return (
+     <div className="space-y-3.5">
+@@ -81,33 +83,33 @@ export function InstancePage({ uuid }: { uuid: string }) {
+           >
+             <ArrowLeft className="size-[18px]" />
+           </button>
+-          <Flag region={node.region} size={24} />
++          {allows("region") && <Flag region={node.region} size={24} />}
+           <div className="min-w-0 flex-1">
+             <div className="flex min-w-0 items-center gap-2">
+               <h1 className="truncate text-lg font-semibold sm:text-xl">{node.name}</h1>
+-              <span
++              {allows("online") && node.online !== undefined && <span
+                 className={cn(
+                   "chip-pill shrink-0",
+                   node.online ? "chip-online" : "chip-offline"
+                 )}
+               >
+                 {node.online ? "在线" : "离线"}
+-              </span>
++              </span>}
+             </div>
+             <div className="mt-1 flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground">
+               {/* eslint-disable-next-line @next/next/no-img-element */}
+-              <img
++              {allows("os") && node.os && <img
+                 src={getOSImage(node.os)}
+                 alt={getOSName(node.os)}
+                 className="size-3.5 shrink-0 object-contain"
+                 onError={(event) => {
+                   event.currentTarget.style.display = "none";
+                 }}
+-              />
+-              <span className="truncate">
+-                {getRegionDisplayName(node.region) || node.region || "未知地区"}
+-                {node.group ? ` · ${node.group}` : ""}
+-              </span>
++              />}
++              {(allows("region") || allows("group")) && <span className="truncate">
++                {[allows("region") ? getRegionDisplayName(node.region) || node.region || "未知地区" : "",
++                  allows("group") ? node.group : ""].filter(Boolean).join(" · ")}
++              </span>}
+             </div>
+           </div>
+           {tags.length > 0 ? (
+@@ -127,35 +129,35 @@ export function InstancePage({ uuid }: { uuid: string }) {
+ 
+       <InstanceInfo node={node} />
+ 
+-      <section className="space-y-3">
++      {(loadEnabled || pingEnabled) && <section className="space-y-3">
+         <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+           <div className="segmented-control w-fit" aria-label="图表类型">
+-            <button
++            {loadEnabled && <button
+               type="button"
+-              className={cn("segment-btn", chartType === "load" && "segment-btn-active")}
++              className={cn("segment-btn", activeChart === "load" && "segment-btn-active")}
+               onClick={() => setChartType("load")}
+-              aria-pressed={chartType === "load"}
++              aria-pressed={activeChart === "load"}
+             >
+               <Activity className="size-3.5" />
+               负载
+-            </button>
++            </button>}
+             {pingEnabled ? (
+               <button
+                 type="button"
+-                className={cn("segment-btn", chartType === "ping" && "segment-btn-active")}
++                className={cn("segment-btn", activeChart === "ping" && "segment-btn-active")}
+                 onClick={() => setChartType("ping")}
+-                aria-pressed={chartType === "ping"}
++                aria-pressed={activeChart === "ping"}
+               >
+                 <RadioTower className="size-3.5" />
+-                延迟
++                {allows("latency") ? "延迟" : "丢包"}
+               </button>
+             ) : null}
+           </div>
+ 
+           <div className="segmented-control max-w-full overflow-x-auto" aria-label="时间范围">
+-            {(chartType === "load" ? loadRanges : pingRanges).map((range) => {
++            {(activeChart === "load" ? loadRanges : pingRanges).map((range) => {
+               const active =
+-                chartType === "load"
++                activeChart === "load"
+                   ? loadHours === range.hours
+                   : pingHours === range.hours;
+               return (
+@@ -164,7 +166,7 @@ export function InstancePage({ uuid }: { uuid: string }) {
+                   type="button"
+                   className={cn("segment-btn", active && "segment-btn-active")}
+                   onClick={() =>
+-                    chartType === "load"
++                    activeChart === "load"
+                       ? setLoadHours(range.hours)
+                       : setPingHours(range.hours)
+                   }
+@@ -178,13 +180,13 @@ export function InstancePage({ uuid }: { uuid: string }) {
+         </div>
+ 
+         <div>
+-          {chartType === "load" ? (
++          {activeChart === "load" ? (
+             <LoadCharts node={node} hours={loadHours} />
+           ) : (
+             <PingChart uuid={node.uuid} hours={pingHours} />
+           )}
+         </div>
+-      </section>
++      </section>}
+     </div>
+   );
+ }
+diff --git a/src/components/instance/LoadCharts.tsx b/src/components/instance/LoadCharts.tsx
+index e277136..04de598 100644
+--- a/src/components/instance/LoadCharts.tsx
++++ b/src/components/instance/LoadCharts.tsx
+@@ -26,16 +26,17 @@ import {
+ } from "@/lib/chart-gaps";
+ import { formatBytes, formatBytesPerSecond } from "@/lib/format";
+ import type { DisplayNode, HistoryRecord } from "@/lib/types";
++import { useApp } from "@/contexts/AppProvider";
+ import { Loading } from "@/components/Loading";
+ 
+ interface LoadPoint {
+   time: number;
+   label: string;
+-  cpu: number;
+-  ram: number;
+-  disk: number;
+-  net_in: number;
+-  net_out: number;
++  cpu?: number;
++  ram?: number;
++  disk?: number;
++  net_in?: number;
++  net_out?: number;
+ }
+ 
+ interface LoadGapPoint {
+@@ -112,6 +113,7 @@ export function LoadCharts({
+   node: DisplayNode;
+   hours: number;
+ }) {
++  const { allows } = useApp();
+   const [records, setRecords] = useState<HistoryRecord[]>([]);
+   const [loading, setLoading] = useState(true);
+   const [error, setError] = useState<string | null>(null);
+@@ -126,14 +128,14 @@ export function LoadCharts({
+           const recent = await fetchRecentStats(node.uuid);
+           if (cancelled) return;
+           setRecords(
+-            recent.map((s) => ({
++            recent.flatMap((s) => s.time ? [{
+               time: s.time,
+               cpu: s.cpu,
+               ram: s.ram,
+               disk: s.disk,
+               net_in: s.net_in,
+               net_out: s.net_out,
+-            }))
++            }] : [])
+           );
+         } else {
+           const data = await fetchLoadHistory(node.uuid, hours);
+@@ -194,8 +196,12 @@ export function LoadCharts({
+   }
+ 
+   const last = samples[samples.length - 1];
+-  const memoryTotal = node.mem_total;
+-  const diskTotal = node.disk_total;
++  const memoryTotal = allows("hardware") && node.mem_total > 0 ? node.mem_total : undefined;
++  const diskTotal = allows("hardware") && node.disk_total > 0 ? node.disk_total : undefined;
++  const speedUp = allows("net_up");
++  const speedDown = allows("net_down");
++  const speedText = (value?: number) => value === undefined ? "—" : formatBytesPerSecond(value);
++  const resourceText = (usage?: number, total?: number) => usage === undefined ? "—" : formatBytes(usage) + (total === undefined ? "" : " / " + formatBytes(total));
+   const timeAxisProps: ComponentProps<typeof XAxis> = {
+     dataKey: "time",
+     type: "number",
+@@ -211,7 +217,7 @@ export function LoadCharts({
+ 
+   return (
+     <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+-      <ChartCard title="CPU" value={`${last.cpu.toFixed(2)}%`}>
++      {allows("cpu") && <ChartCard title="CPU" value={last.cpu === undefined ? "—" : last.cpu.toFixed(2) + "%"}>
+         <ResponsiveContainer width="100%" height="100%">
+           <AreaChart data={data}>
+             <CartesianGrid strokeDasharray="3 3" className="stroke-border/50" />
+@@ -237,19 +243,19 @@ export function LoadCharts({
+             />
+           </AreaChart>
+         </ResponsiveContainer>
+-      </ChartCard>
++      </ChartCard>}
+ 
+-      <ChartCard
++      {allows("memory") && <ChartCard
+         title="内存"
+-        value={`${formatBytes(last.ram)} / ${formatBytes(memoryTotal)}`}
++        value={resourceText(last.ram, memoryTotal)}
+       >
+         <ResponsiveContainer width="100%" height="100%">
+           <AreaChart data={data}>
+             <CartesianGrid strokeDasharray="3 3" className="stroke-border/50" />
+             <XAxis {...timeAxisProps} />
+             <YAxis
+-              domain={[0, memoryTotal]}
+-              ticks={resourceTicks(memoryTotal)}
++              domain={memoryTotal === undefined ? undefined : [0, memoryTotal]}
++              ticks={memoryTotal === undefined ? undefined : resourceTicks(memoryTotal)}
+               allowDataOverflow
+               tick={{ fontSize: 10 }}
+               width={56}
+@@ -275,19 +281,19 @@ export function LoadCharts({
+             />
+           </AreaChart>
+         </ResponsiveContainer>
+-      </ChartCard>
++      </ChartCard>}
+ 
+-      <ChartCard
++      {allows("disk") && <ChartCard
+         title="硬盘"
+-        value={`${formatBytes(last.disk)} / ${formatBytes(diskTotal)}`}
++        value={resourceText(last.disk, diskTotal)}
+       >
+         <ResponsiveContainer width="100%" height="100%">
+           <AreaChart data={data}>
+             <CartesianGrid strokeDasharray="3 3" className="stroke-border/50" />
+             <XAxis {...timeAxisProps} />
+             <YAxis
+-              domain={[0, diskTotal]}
+-              ticks={resourceTicks(diskTotal)}
++              domain={diskTotal === undefined ? undefined : [0, diskTotal]}
++              ticks={diskTotal === undefined ? undefined : resourceTicks(diskTotal)}
+               allowDataOverflow
+               tick={{ fontSize: 10 }}
+               width={56}
+@@ -313,11 +319,11 @@ export function LoadCharts({
+             />
+           </AreaChart>
+         </ResponsiveContainer>
+-      </ChartCard>
++      </ChartCard>}
+ 
+-      <ChartCard
++      {(speedUp || speedDown) && <ChartCard
+         title="网络"
+-        value={`↑ ${formatBytesPerSecond(last.net_out)}  ↓ ${formatBytesPerSecond(last.net_in)}`}
++        value={[speedUp ? "↑ " + speedText(last.net_out) : "", speedDown ? "↓ " + speedText(last.net_in) : ""].filter(Boolean).join("  ")}
+       >
+         <ResponsiveContainer width="100%" height="100%">
+           <AreaChart data={data}>
+@@ -336,7 +342,7 @@ export function LoadCharts({
+               ]) as never}
+               contentStyle={TOOLTIP_STYLE}
+             />
+-            <Area
++            {speedUp && <Area
+               type="monotone"
+               dataKey="net_out"
+               stroke={CHART_COLORS.netOut}
+@@ -345,8 +351,8 @@ export function LoadCharts({
+               strokeWidth={2}
+               connectNulls={false}
+               isAnimationActive={false}
+-            />
+-            <Area
++            />}
++            {speedDown && <Area
+               type="monotone"
+               dataKey="net_in"
+               stroke={CHART_COLORS.netIn}
+@@ -355,10 +361,10 @@ export function LoadCharts({
+               strokeWidth={2}
+               connectNulls={false}
+               isAnimationActive={false}
+-            />
++            />}
+           </AreaChart>
+         </ResponsiveContainer>
+-      </ChartCard>
++      </ChartCard>}
+     </div>
+   );
+ }
+diff --git a/src/components/instance/PingChart.tsx b/src/components/instance/PingChart.tsx
+index bb327e9..1da2702 100644
+--- a/src/components/instance/PingChart.tsx
++++ b/src/components/instance/PingChart.tsx
+@@ -11,6 +11,7 @@ import {
+   YAxis,
+ } from "recharts";
+ import { Loading } from "@/components/Loading";
++import { useApp } from "@/contexts/AppProvider";
+ import { fetchPingHistory, fetchPingMetricStats } from "@/lib/api";
+ import {
+   formatChartTooltipLabel,
+@@ -51,8 +52,8 @@ interface PingSeriesPoint {
+ interface PingTaskDisplay {
+   id: number;
+   name: string;
+-  latency: number;
+-  loss: number;
++  latency: number | null;
++  loss: number | null;
+   color: string;
+ }
+ 
+@@ -63,6 +64,11 @@ export function PingChart({
+   uuid: string;
+   hours: number;
+ }) {
++  const { allows } = useApp();
++  const showLatency = allows("latency");
++  const showLoss = allows("loss");
++  const chartLabel = showLatency ? "延迟" : "丢包";
++  const unit = showLatency ? "ms" : "%";
+   const [data, setData] = useState<PingHistoryResponse | null>(null);
+   const [metricStats, setMetricStats] = useState<PingMetricTaskStats[]>([]);
+   const [loading, setLoading] = useState(true);
+@@ -125,7 +131,9 @@ export function PingChart({
+       taskPoints.push({
+         time: t,
+         label: new Date(r.time).toLocaleString(),
+-        value: r.value >= 0 ? r.value : null,
++        value: showLatency
++          ? typeof r.value === "number" && r.value >= 0 ? r.value : null
++          : typeof r.loss === "number" ? r.loss : null,
+       });
+       pointsByTask.set(r.task_id, taskPoints);
+     }
+@@ -138,22 +146,22 @@ export function PingChart({
+       points.sort((left, right) => left.time - right.time);
+       seriesByTask.set(
+         taskId,
+-        insertTimelineGaps(
++        showLoss ? insertTimelineGaps(
+           points,
+           (time) => ({ time, label: "", value: null }),
+           getChartGapLimit(hours)
+-        )
++        ) : points
+       );
+     }
+     return { chartData, tasks, seriesByTask };
+-  }, [data, hours]);
++  }, [data, hours, showLatency, showLoss]);
+   const timeRange = useMemo(
+     () => getChartTimeRange(hours),
+     [data, hours]
+   );
+   const taskDisplays = useMemo<PingTaskDisplay[]>(() => {
+     const recordStats = new Map(
+-      summarizePingRecordsByTask(data?.records ?? []).map((item) => [
++      summarizePingRecordsByTask(data?.records ?? [], false, showLoss).map((item) => [
+         item.taskId,
+         item,
+       ])
+@@ -165,19 +173,19 @@ export function PingChart({
+       // Keep the headline latency tied to the records that draw this task's
+       // line. Metric stats can briefly lag or disagree after a task is added.
+       if (!fallback) return [];
+-      const latency = fallback.latestLatency;
+-      const loss = exactLoss.get(task.id) ?? fallback.loss;
+-      if (!Number.isFinite(latency) || !Number.isFinite(loss)) return [];
++      const latency = showLatency ? fallback.latestLatency : null;
++      const loss = showLoss ? exactLoss.get(task.id) ?? fallback.loss : null;
++      if (latency === null && loss === null) return [];
+ 
+       return [{
+         id: task.id,
+         name: task.name,
+-        latency: Number(latency),
+-        loss: Number(loss),
++        latency,
++        loss,
+         color: PALETTE[index % PALETTE.length],
+       }];
+     });
+-  }, [data, metricStats, tasks, uuid]);
++  }, [data, metricStats, tasks, uuid, showLatency, showLoss]);
+   const visibleTaskDisplays = taskDisplays.filter(
+     (task) => !hiddenTaskIds.has(task.id)
+   );
+@@ -191,7 +199,7 @@ export function PingChart({
+     });
+   };
+ 
+-  if (loading) return <Loading text="加载延迟图表…" className="min-h-[20vh]" />;
++  if (loading) return <Loading text={`加载${chartLabel}图表…`} className="min-h-[20vh]" />;
+   if (error) {
+     return (
+       <div className="glass-panel rounded-lg p-6 text-center text-sm text-destructive">
+@@ -202,7 +210,7 @@ export function PingChart({
+   if (!chartData.length || !tasks.length) {
+     return (
+       <div className="glass-panel rounded-lg p-6 text-center text-sm text-muted-foreground">
+-        暂无延迟数据
++        暂无{chartLabel}数据
+       </div>
+     );
+   }
+@@ -210,7 +218,7 @@ export function PingChart({
+   return (
+     <div className="glass-panel rounded-lg p-4">
+       <div className="mb-3 flex flex-col gap-2 border-b border-border/60 pb-3">
+-        <h3 className="text-sm font-semibold">延迟监测</h3>
++        <h3 className="text-sm font-semibold">{chartLabel}监测</h3>
+         {taskDisplays.length ? (
+           <div className="flex flex-wrap gap-x-5 gap-y-1.5">
+             {taskDisplays.map((task) => {
+@@ -220,13 +228,17 @@ export function PingChart({
+                   key={task.id}
+                   type="button"
+                   aria-pressed={visible}
+-                  aria-label={`${visible ? "隐藏" : "显示"}${task.name}延迟曲线`}
++                  aria-label={`${visible ? "隐藏" : "显示"}${task.name}${chartLabel}曲线`}
+                   className={cn(
+                     "flex min-w-0 items-center gap-2 rounded-sm px-1 py-0.5 text-left text-xs",
+                     "transition-opacity duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50",
+                     visible ? "opacity-100" : "opacity-35 hover:opacity-65"
+                   )}
+-                  title={`${visible ? "点击隐藏" : "点击显示"} ${task.name}\n延迟 ${task.latency.toFixed(1)} ms\n丢包 ${task.loss.toFixed(1)}%`}
++                  title={[
++                    `${visible ? "点击隐藏" : "点击显示"} ${task.name}`,
++                    task.latency === null ? "" : `延迟 ${task.latency.toFixed(1)} ms`,
++                    task.loss === null ? "" : `丢包 ${task.loss.toFixed(1)}%`,
++                  ].filter(Boolean).join("\n")}
+                   onClick={() => toggleTask(task.id)}
+                 >
+                   <span
+@@ -236,12 +248,12 @@ export function PingChart({
+                   <span className="min-w-0 max-w-40 truncate font-medium">
+                     {task.name}
+                   </span>
+-                  <span className="shrink-0 whitespace-nowrap tabular-nums text-muted-foreground">
++                  {task.latency !== null && <span className="shrink-0 whitespace-nowrap tabular-nums text-muted-foreground">
+                     {task.latency.toFixed(1)} ms
+-                  </span>
+-                  <span className="shrink-0 whitespace-nowrap tabular-nums text-muted-foreground">
++                  </span>}
++                  {task.loss !== null && <span className="shrink-0 whitespace-nowrap tabular-nums text-muted-foreground">
+                     丢包 {task.loss.toFixed(1)}%
+-                  </span>
++                  </span>}
+                 </button>
+               );
+             })}
+@@ -268,13 +280,13 @@ export function PingChart({
+             <YAxis
+               tick={{ fontSize: 10 }}
+               width={40}
+-              unit="ms"
++              unit={unit}
+               tickFormatter={(v) => `${v}`}
+             />
+             <Tooltip
+               labelFormatter={formatChartTooltipLabel as never}
+               formatter={((v: number, name: string) => [
+-                `${Number(v).toFixed(1)} ms`,
++                `${Number(v).toFixed(1)} ${unit}`,
+                 name,
+               ]) as never}
+               contentStyle={{
+@@ -302,7 +314,7 @@ export function PingChart({
+         </ResponsiveContainer>
+         {taskDisplays.length > 0 && visibleTaskDisplays.length === 0 ? (
+           <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-xs text-muted-foreground">
+-            已隐藏全部延迟任务
++            已隐藏全部{chartLabel}任务
+           </div>
+         ) : null}
+       </div>
+diff --git a/src/contexts/AppProvider.tsx b/src/contexts/AppProvider.tsx
+index ca33e5f..02052f7 100644
+--- a/src/contexts/AppProvider.tsx
++++ b/src/contexts/AppProvider.tsx
+@@ -30,6 +30,7 @@ import {
+   resolveBackground,
+ } from "@/lib/theme-settings";
+ import { getLiveWebSocket } from "@/lib/websocket";
++import { clearPingCache } from "@/hooks/useNodePingStats";
+ import type {
+   Appearance,
+   DisplayNode,
+@@ -44,6 +45,8 @@ interface AppContextValue {
+   loading: boolean;
+   error: string | null;
+   publicInfo: PublicInfo | null;
++  allows: (field: string) => boolean;
++  visibilityEpoch: number;
+   nodes: DisplayNode[];
+   metricRetention: MetricRetention;
+   overview: ReturnType<typeof calcOverview>;
+@@ -78,7 +81,8 @@ function getRetentionHours(
+   const byName = new Map(
+     definitions.map((definition) => [definition.name, definition.retention_days])
+   );
+-  return Math.min(...names.map((name) => byName.get(name) ?? 0)) * 24;
++  const available = names.flatMap((name) => byName.has(name) ? [byName.get(name)!] : []);
++  return available.length ? Math.min(...available) * 24 : 0;
+ }
+ 
+ function resolveMetricRetention(
+@@ -86,7 +90,7 @@ function resolveMetricRetention(
+ ): MetricRetention {
+   return {
+     loadHours: getRetentionHours(definitions, LOAD_METRIC_KEYS),
+-    pingHours: getRetentionHours(definitions, ["ping.latency_ms"]),
++    pingHours: getRetentionHours(definitions, ["ping.latency_ms", "ping.loss"]),
+   };
+ }
+ 
+@@ -116,6 +120,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
+   const [loading, setLoading] = useState(true);
+   const [error, setError] = useState<string | null>(null);
+   const [publicInfo, setPublicInfo] = useState<PublicInfo | null>(null);
++  const [visibilityEpoch, setVisibilityEpoch] = useState(0);
+   const [rawNodes, setRawNodes] = useState<NodeData[]>([]);
+   const [liveMap, setLiveMap] = useState<LiveStatusMap | null>(null);
+   const [metricRetention, setMetricRetention] = useState<MetricRetention>({
+@@ -129,6 +134,23 @@ export function AppProvider({ children }: { children: ReactNode }) {
+     FALLBACK_EXCHANGE_RATES
+   );
+   const themeSwitchFrame = useRef<number | null>(null);
++  const loadedVersion = useRef<string | undefined>(undefined);
++  const requestSequence = useRef(0);
++  const polling = useRef(false);
++
++  const allows = useCallback(
++    (field: string) => publicInfo?.visitor_access === true && publicInfo.visitor_visibility?.[field] === true,
++    [publicInfo]
++  );
++
++  const clearMonitoring = useCallback(() => {
++    ++requestSequence.current;
++    loadedVersion.current = undefined;
++    clearPingCache();
++    setRawNodes([]);
++    setLiveMap(null);
++    setVisibilityEpoch((value) => value + 1);
++  }, []);
+ 
+   const settings = useMemo(
+     () => mergeThemeSettings(publicInfo?.theme_settings),
+@@ -165,27 +187,90 @@ export function AppProvider({ children }: { children: ReactNode }) {
+     }
+   }, []);
+ 
+-  const refresh = useCallback(async () => {
++  const syncVisibility = useCallback(async (force: boolean) => {
++    if (!force && polling.current) return;
++    polling.current = true;
++    let request = ++requestSequence.current;
+     try {
+-      setError(null);
+-      const [pub, nodes, metricDefinitions] = await Promise.all([
+-        fetchPublicInfo(),
+-        fetchNodes(),
+-        fetchMetricDefinitions(),
+-      ]);
++      const pub = await fetchPublicInfo();
++      if (request !== requestSequence.current) return;
++      const version = pub.visitor_visibility_version;
++      if (!force && loadedVersion.current === version) return;
++      if (loadedVersion.current !== version || force) {
++        clearMonitoring();
++        request = requestSequence.current;
++      }
+       setPublicInfo(pub);
++      setError(null);
++      if (!version || pub.visitor_access !== true) {
++        setLoading(false);
++        return;
++      }
++      setLoading(true);
++      const [nodes, metricDefinitions] = await Promise.all([fetchNodes(), fetchMetricDefinitions()]);
++      if (request !== requestSequence.current) return;
++      // Confirm the nodes and definitions were fetched for the same view.
++      const current = await fetchPublicInfo();
++      if (request !== requestSequence.current) return;
++      if (current.visitor_visibility_version !== version || current.visitor_access !== true) {
++        setPublicInfo(current);
++        return;
++      }
++      loadedVersion.current = version;
+       setRawNodes(nodes);
+       setMetricRetention(resolveMetricRetention(metricDefinitions));
+ 
+-      // init appearance from localStorage or theme default
+       const defaults = mergeThemeSettings(pub.theme_settings);
+       setAppearanceState(readStoredAppearance(defaults.defaultAppearance));
+     } catch (e) {
+-      setError(e instanceof Error ? e.message : "加载失败");
++      if (request === requestSequence.current) {
++        clearMonitoring();
++        request = requestSequence.current;
++        setPublicInfo(null);
++        setError(e instanceof Error ? e.message : "加载失败");
++      }
+     } finally {
+-      setLoading(false);
++      polling.current = false;
++      if (request === requestSequence.current) setLoading(false);
+     }
+-  }, []);
++  }, [clearMonitoring]);
++  const refresh = useCallback(() => syncVisibility(true), [syncVisibility]);
++
++  useEffect(() => {
++    const suspend = () => {
++      clearMonitoring();
++      setPublicInfo(null);
++      setLoading(true);
++      getLiveWebSocket().disconnect();
++    };
++    const revalidate = () => {
++      if (document.visibilityState === "visible") {
++        suspend();
++        void refresh();
++      }
++    };
++    const onPageShow = (event: PageTransitionEvent) => {
++      if (event.persisted) revalidate();
++    };
++    const onAuthChange = (event: StorageEvent) => {
++      if (event.key === "komari-auth-changed") revalidate();
++    };
++    const timer = window.setInterval(() => {
++      if (!document.hidden) void syncVisibility(false);
++    }, 2000);
++    document.addEventListener("visibilitychange", revalidate);
++    window.addEventListener("pagehide", suspend);
++    window.addEventListener("pageshow", onPageShow);
++    window.addEventListener("storage", onAuthChange);
++    return () => {
++      ++requestSequence.current;
++      window.clearInterval(timer);
++      document.removeEventListener("visibilitychange", revalidate);
++      window.removeEventListener("pagehide", suspend);
++      window.removeEventListener("pageshow", onPageShow);
++      window.removeEventListener("storage", onAuthChange);
++    };
++  }, [clearMonitoring, refresh, syncVisibility]);
+ 
+   // bootstrap
+   useEffect(() => {
+@@ -243,15 +328,26 @@ export function AppProvider({ children }: { children: ReactNode }) {
+ 
+   // live websocket
+   useEffect(() => {
+-    if (loading) return;
++    if (loading || publicInfo?.visitor_access !== true || !loadedVersion.current) return;
+     const ws = getLiveWebSocket();
+-    const unsub = ws.subscribe(setLiveMap);
++    const unsub = ws.subscribe((map, version) => {
++      if (map && version === loadedVersion.current) {
++        setLiveMap(map);
++      } else if (version || map) {
++        clearMonitoring();
++        setLoading(true);
++        void refresh();
++      } else {
++        setLiveMap(null);
++        void syncVisibility(false);
++      }
++    });
+     ws.connect();
+     return () => {
+       unsub();
+       ws.disconnect();
+     };
+-  }, [loading]);
++  }, [loading, publicInfo?.visitor_access, visibilityEpoch, clearMonitoring, refresh, syncVisibility]);
+ 
+   // apply dark class + background
+   useEffect(() => {
+@@ -277,8 +373,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
+   // Komari's admin node list stores its drag-and-drop order in `weight`.
+   const nodes = useMemo(
+     () =>
+-      mergeNodes(rawNodes, liveMap).sort((a, b) => a.weight - b.weight),
+-    [rawNodes, liveMap]
++      mergeNodes(rawNodes, liveMap, allows("online")).sort((a, b) => a.weight - b.weight),
++    [rawNodes, liveMap, allows]
+   );
+ 
+   const overview = useMemo(
+@@ -331,6 +427,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
+     loading,
+     error,
+     publicInfo,
++    allows,
++    visibilityEpoch,
+     nodes,
+     metricRetention,
+     overview,
+diff --git a/src/hooks/useNodePingStats.ts b/src/hooks/useNodePingStats.ts
+index 9648911..2c6ea6d 100644
+--- a/src/hooks/useNodePingStats.ts
++++ b/src/hooks/useNodePingStats.ts
+@@ -60,6 +60,12 @@ const BAR_COUNT = 20;
+ const CACHE_TTL = 60_000;
+ const REFRESH_INTERVAL = 60_000;
+ const cache = new Map<string, CacheEntry>();
++let cacheGeneration = 0;
++
++export function clearPingCache() {
++  cache.clear();
++  cacheGeneration++;
++}
+ 
+ const PING_SLOTS = [
+   {
+@@ -68,18 +74,18 @@ const PING_SLOTS = [
+     color: "#fb7185",
+     aliases: ["电信", "chinatelecom", "telecom", "ctcc"],
+   },
+-  {
+-    key: "mobile",
+-    label: "移动",
+-    color: "#34d399",
+-    aliases: ["移动", "chinamobile", "mobile", "cmcc"],
+-  },
+   {
+     key: "unicom",
+     label: "联通",
+     color: "#60a5fa",
+     aliases: ["联通", "chinaunicom", "unicom", "cucc"],
+   },
++  {
++    key: "mobile",
++    label: "移动",
++    color: "#34d399",
++    aliases: ["移动", "chinamobile", "mobile", "cmcc"],
++  },
+ ] as const;
+ 
+ function normalizeTaskName(name: string): string {
+@@ -143,12 +149,14 @@ async function loadPingData(
+     return hit.data;
+   }
+ 
++  const generation = cacheGeneration;
+   const promise = fetchPingData(uuid, hours)
+     .then((data) => {
+-      cache.set(key, { at: Date.now(), data });
++      if (generation === cacheGeneration) cache.set(key, { at: Date.now(), data });
+       return data;
+     })
+     .catch((error) => {
++      if (generation !== cacheGeneration) throw error;
+       if (hit?.data) {
+         cache.set(key, { at: hit.at, data: hit.data });
+         return hit.data;
+@@ -201,7 +209,8 @@ export function useNodePingStats(
+   uuid: string,
+   enabled = true,
+   hours = 1,
+-  selection: PingTaskSelection | null = null
++  selection: PingTaskSelection | null = null,
++  showLoss = true,
+ ): NodePingStats {
+   const [data, setData] = useState<PingData | null>(null);
+   const [loading, setLoading] = useState(false);
+@@ -262,7 +271,8 @@ export function useNodePingStats(
+ 
+     const recordStats = summarizePingRecords(
+       data.history.records,
+-      selection !== null
++      selection !== null,
++      showLoss,
+     );
+     const summaries = new Map(
+       recordStats.tasks.map((summary) => [
+@@ -329,8 +339,8 @@ export function useNodePingStats(
+         label,
+         name: task.name,
+         color,
+-        latencyDisplay: `${Math.round(summary.latestLatency)} ms`,
+-        lossDisplay: `${(exactLoss.get(task.id) ?? summary.loss).toFixed(1)}%`,
++        latencyDisplay: summary.latestLatency === null ? "—" : `${Math.round(summary.latestLatency)} ms`,
++        lossDisplay: (exactLoss.get(task.id) ?? summary.loss)?.toFixed(1)?.concat("%") ?? "—",
+         latencyBars: summary.history.map((point, index) => ({
+           key: `latency-${task.id}-${point.time}-${index}`,
+           className:
+@@ -355,17 +365,18 @@ export function useNodePingStats(
+         })),
+       })
+     );
+-    const exactLossValues = recordStats.tasks.map(
+-      (summary) => exactLoss.get(summary.taskId) ?? summary.loss
+-    );
++    const exactLossValues = recordStats.tasks.flatMap((summary) => {
++      const value = exactLoss.get(summary.taskId) ?? summary.loss;
++      return value === null ? [] : [value];
++    });
+     const aggregateHistory = recordStats.history;
+ 
+     return {
+       tasks,
+-      latencyDisplay: recordStats.hasData
++      latencyDisplay: recordStats.avgLatency !== null
+         ? `${Math.round(recordStats.avgLatency)} ms`
+         : "-",
+-      lossDisplay: recordStats.hasData
++      lossDisplay: exactLossValues.length
+         ? `${average(exactLossValues).toFixed(1)}%`
+         : "-",
+       latencyBars: aggregateHistory.length
+diff --git a/src/lib/api.ts b/src/lib/api.ts
+index 686fe51..98f713a 100644
+--- a/src/lib/api.ts
++++ b/src/lib/api.ts
+@@ -66,7 +66,7 @@ export async function fetchRecentStats(uuid: string): Promise<LiveStatus[]> {
+     uuid,
+   });
+   if (!Array.isArray(data)) return [];
+-  return data.map((stats) => convertNodeStatsToLiveStatus(stats, true));
++  return data.map((stats) => convertNodeStatsToLiveStatus(stats));
+ }
+ 
+ export async function fetchLoadHistory(
+diff --git a/src/lib/billing.ts b/src/lib/billing.ts
+index 1d264c2..d04479f 100644
+--- a/src/lib/billing.ts
++++ b/src/lib/billing.ts
+@@ -138,8 +138,9 @@ function parseBillingCycleType(billingCycle: number): BillingCycleType {
+   return "custom";
+ }
+ 
+-function getBillingCycleText(billingCycle: number): string {
+-  return CYCLE_TEXT[parseBillingCycleType(billingCycle)];
++export function formatBillingCycle(billingCycle: number): string {
++  const type = parseBillingCycleType(billingCycle);
++  return type === "custom" ? `${billingCycle} 天` : CYCLE_TEXT[type];
+ }
+ 
+ /** price: -1 free, 0 unset, >0 paid */
+@@ -153,21 +154,12 @@ function getCurrencySymbol(currency = "¥"): string {
+   return normalized === "OTHER" ? value || "¥" : ASSET_SYMBOLS[normalized];
+ }
+ 
+-function formatPrice(price: number, currency = "¥"): string {
++export function formatPrice(price: number, currency: string): string {
+   if (price === -1) return "免费";
+   if (price === 0) return "未设置";
+   return `${getCurrencySymbol(currency)}${price}`;
+ }
+ 
+-export function formatPriceWithCycle(
+-  price: number,
+-  billingCycle: number,
+-  currency = "¥"
+-): string {
+-  if (!isPaidPrice(price)) return formatPrice(price, currency);
+-  return `${formatPrice(price, currency)} / ${getBillingCycleText(billingCycle)}`;
+-}
+-
+ /**
+  * Remaining value proportional to remaining days in one billing cycle.
+  * - unpaid / free → 0
+@@ -230,6 +222,7 @@ export function calcAssetTotals(
+ 
+   for (const node of nodes) {
+     if (!isPaidPrice(node.price)) continue;
++    paidCount += 1;
+     const convertedPrice = convertAssetValue(
+       node.price,
+       node.currency,
+@@ -244,7 +237,6 @@ export function calcAssetTotals(
+       targetCurrency,
+       rates
+     );
+-    paidCount += 1;
+   }
+ 
+   return {
+diff --git a/src/lib/converters.ts b/src/lib/converters.ts
+index 2d84dfc..3a9e3d5 100644
+--- a/src/lib/converters.ts
++++ b/src/lib/converters.ts
+@@ -2,23 +2,23 @@ import type { LiveStatus, NodeStats } from "./types";
+ 
+ export function convertNodeStatsToLiveStatus(
+   stats: NodeStats,
+-  isOnline: boolean
++  isOnline?: boolean
+ ): LiveStatus {
+   return {
+     time: stats.updated_at,
+-    cpu: stats.cpu.usage,
+-    ram: stats.ram.used,
+-    load: stats.load.load1,
+-    load5: stats.load.load5,
+-    load15: stats.load.load15,
+-    disk: stats.disk.used,
+-    net_in: stats.network.down,
+-    net_out: stats.network.up,
+-    net_total_up: stats.network.totalUp,
+-    net_total_down: stats.network.totalDown,
++    cpu: stats.cpu?.usage,
++    ram: stats.ram?.used,
++    load: stats.load?.load1,
++    load5: stats.load?.load5,
++    load15: stats.load?.load15,
++    disk: stats.disk?.used,
++    net_in: stats.network?.down,
++    net_out: stats.network?.up,
++    net_total_up: stats.network?.totalUp,
++    net_total_down: stats.network?.totalDown,
+     process: stats.process,
+-    connections: stats.connections.tcp,
+-    connections_udp: stats.connections.udp,
++    connections: stats.connections?.tcp,
++    connections_udp: stats.connections?.udp,
+     online: isOnline,
+     uptime: stats.uptime,
+     message: stats.message,
+diff --git a/src/lib/metrics.ts b/src/lib/metrics.ts
+index 8997c3f..319af6d 100644
+--- a/src/lib/metrics.ts
++++ b/src/lib/metrics.ts
+@@ -30,8 +30,9 @@ export function getTrafficUsed(
+   }
+ }
+ 
+-export function getTrafficUsedPercentage(node: DisplayNode): number {
+-  if (!node.traffic_limit || node.traffic_limit <= 0) return 0;
++export function getTrafficUsedPercentage(node: DisplayNode): number | undefined {
++  if (node.traffic_limit === undefined || node.net_total_up === undefined || node.net_total_down === undefined) return;
++  if (node.traffic_limit <= 0) return 0;
+   const used = getTrafficUsed(
+     node.net_total_up,
+     node.net_total_down,
+@@ -48,33 +49,19 @@ function mergeNode(
+   node: NodeData,
+   live?: LiveStatus
+ ): DisplayNode {
+-  return {
+-    ...node,
+-    online: live?.online ?? false,
+-    cpu: live?.cpu ?? 0,
+-    ram: live?.ram ?? 0,
+-    disk: live?.disk ?? 0,
+-    load: live?.load ?? 0,
+-    load5: live?.load5 ?? 0,
+-    load15: live?.load15 ?? 0,
+-    net_in: live?.net_in ?? 0,
+-    net_out: live?.net_out ?? 0,
+-    net_total_up: live?.net_total_up ?? 0,
+-    net_total_down: live?.net_total_down ?? 0,
+-    uptime: live?.uptime ?? 0,
+-    process: live?.process ?? 0,
+-    connections: live?.connections ?? 0,
+-    connections_udp: live?.connections_udp ?? 0,
+-    message: live?.message,
+-    updated_at_live: live?.time,
+-  };
++  return { ...node, ...live, name: node.name ?? "节点", updated_at_live: live?.time };
+ }
+ 
+ export function mergeNodes(
+   nodes: NodeData[],
+-  liveMap: LiveStatusMap | null
++  liveMap: LiveStatusMap | null,
++  onlineVisible: boolean
+ ): DisplayNode[] {
+-  return nodes.map((n) => mergeNode(n, liveMap?.[n.uuid]));
++  return nodes.map((n) => {
++    const node = mergeNode(n, liveMap?.[n.uuid]);
++    if (onlineVisible && liveMap && node.online === undefined) node.online = false;
++    return node;
++  });
+ }
+ 
+ export function calcOverview(
+@@ -91,8 +78,8 @@ export function calcOverview(
+   for (const n of nodes) {
+     trafficUp += n.net_total_up || 0;
+     trafficDown += n.net_total_down || 0;
+-    if (n.online) {
+-      online += 1;
++    if (n.online) online += 1;
++    if (n.online !== false) {
+       speedUp += n.net_out || 0;
+       speedDown += n.net_in || 0;
+     }
+diff --git a/src/lib/ping.ts b/src/lib/ping.ts
+index aded638..e266053 100644
+--- a/src/lib/ping.ts
++++ b/src/lib/ping.ts
+@@ -8,15 +8,14 @@ interface PingTaskHistoryPoint {
+ 
+ interface PingRecordTaskSummary {
+   taskId: number;
+-  avgLatency: number;
+-  latestLatency: number;
+-  loss: number;
++  avgLatency: number | null;
++  latestLatency: number | null;
++  loss: number | null;
+   history: PingTaskHistoryPoint[];
+ }
+ 
+ interface PingRecordSummary {
+-  avgLatency: number;
+-  avgLoss: number;
++  avgLatency: number | null;
+   history: PingTaskHistoryPoint[];
+   hasData: boolean;
+   tasks: PingRecordTaskSummary[];
+@@ -29,7 +28,16 @@ function average(values: number[]): number {
+   return values.reduce((sum, value) => sum + value, 0) / values.length;
+ }
+ 
+-function buildTaskHistory(records: PingRecord[]): PingTaskHistoryPoint[] {
++function sampleLatency(record: PingRecord): number[] {
++  return typeof record.value === "number" && record.value >= 0 ? [record.value] : [];
++}
++
++function sampleLoss(record: PingRecord): number[] {
++  if (typeof record.loss === "number") return [record.loss];
++  return typeof record.value === "number" ? [record.value < 0 ? 100 : 0] : [];
++}
++
++function buildTaskHistory(records: PingRecord[], showLoss: boolean): PingTaskHistoryPoint[] {
+   const samples = records
+     .map((record) => ({
+       ...record,
+@@ -38,6 +46,12 @@ function buildTaskHistory(records: PingRecord[]): PingTaskHistoryPoint[] {
+     .filter((record) => Number.isFinite(record.timestamp))
+     .sort((left, right) => left.timestamp - right.timestamp);
+   if (!samples.length) return [];
++  if (!showLoss) {
++    const stride = Math.max(1, Math.ceil(samples.length / HISTORY_BUCKET_COUNT));
++    return samples.filter((_, index) => index % stride === 0).map((record) => ({
++      time: record.time, latency: sampleLatency(record)[0] ?? null, loss: null,
++    }));
++  }
+ 
+   const first = samples[0].timestamp;
+   const last = samples.at(-1)?.timestamp ?? first;
+@@ -58,15 +72,12 @@ function buildTaskHistory(records: PingRecord[]): PingTaskHistoryPoint[] {
+       sampleIndex += 1;
+     }
+ 
+-    const valid = bucket.filter((record) => record.value >= 0);
++    const latency = bucket.flatMap(sampleLatency);
++    const loss = bucket.flatMap(sampleLoss);
+     history.push({
+       time: new Date(start).toISOString(),
+-      latency: valid.length
+-        ? average(valid.map((record) => record.value))
+-        : null,
+-      loss: bucket.length
+-        ? ((bucket.length - valid.length) / bucket.length) * 100
+-        : null,
++      latency: latency.length ? average(latency) : null,
++      loss: loss.length ? average(loss) : null,
+     });
+   }
+ 
+@@ -75,7 +86,8 @@ function buildTaskHistory(records: PingRecord[]): PingTaskHistoryPoint[] {
+ 
+ export function summarizePingRecordsByTask(
+   records: PingRecord[],
+-  includeHistory = false
++  includeHistory = false,
++  showLoss = true,
+ ): PingRecordTaskSummary[] {
+   const taskRecords = new Map<number, PingRecord[]>();
+   for (const record of records) {
+@@ -85,39 +97,35 @@ export function summarizePingRecordsByTask(
+   }
+ 
+   return [...taskRecords.entries()].flatMap(([taskId, taskValues]) => {
+-    const valid = taskValues.filter((record) => record.value >= 0);
+-    if (!valid.length) return [];
+-
+-    const latest = valid.reduce((current, record) =>
+-      new Date(record.time).getTime() > new Date(current.time).getTime()
+-        ? record
+-        : current
+-    );
++    const valid = taskValues.filter((record) => sampleLatency(record).length > 0);
++    const loss = showLoss ? taskValues.flatMap(sampleLoss) : [];
++    if (!valid.length && !loss.length) return [];
++    const latest = [...valid].sort((a, b) => Date.parse(b.time) - Date.parse(a.time))[0];
+     return [{
+       taskId,
+-      avgLatency: average(valid.map((record) => record.value)),
+-      latestLatency: latest.value,
+-      loss:
+-        ((taskValues.length - valid.length) / taskValues.length) * 100,
+-      history: includeHistory ? buildTaskHistory(taskValues) : [],
++      avgLatency: valid.length ? average(valid.flatMap(sampleLatency)) : null,
++      latestLatency: latest?.value ?? null,
++      loss: loss.length ? average(loss) : null,
++      history: includeHistory ? buildTaskHistory(taskValues, showLoss) : [],
+     }];
+   });
+ }
+ 
+ export function summarizePingRecords(
+   records: PingRecord[],
+-  includeTaskHistory = false
++  includeTaskHistory = false,
++  showLoss = true,
+ ): PingRecordSummary {
+-  const tasks = summarizePingRecordsByTask(records, includeTaskHistory);
++  const tasks = summarizePingRecordsByTask(records, includeTaskHistory, showLoss);
+   const includedTaskIds = new Set(tasks.map((task) => task.taskId));
+   const includedRecords = records.filter((record) =>
+     includedTaskIds.has(record.task_id)
+   );
+ 
++  const latencies = tasks.flatMap((task) => task.avgLatency === null ? [] : [task.avgLatency]);
+   return {
+-    avgLatency: average(tasks.map((task) => task.avgLatency)),
+-    avgLoss: average(tasks.map((task) => task.loss)),
+-    history: buildTaskHistory(includedRecords),
++    avgLatency: latencies.length ? average(latencies) : null,
++    history: buildTaskHistory(includedRecords, showLoss),
+     hasData: tasks.length > 0,
+     tasks,
+   };
+@@ -127,16 +135,9 @@ export function getExactPingLossByTask(
+   uuid: string,
+   stats: PingMetricTaskStats[]
+ ): Map<number, number> {
+-  return new Map(
+-    stats
+-      .filter(
+-        (item) =>
+-          item.entity_id === uuid &&
+-          item.total > 0 &&
+-          item.valid > 0 &&
+-          !item.loss_approximate &&
+-          Number.isFinite(item.loss)
+-      )
+-      .map((item) => [Number(item.task_id), item.loss])
+-  );
++  return new Map(stats.flatMap((item) =>
++    item.entity_id === uuid && (item.total === undefined || item.total > 0) &&
++    !item.loss_approximate && typeof item.loss === "number" && Number.isFinite(item.loss)
++      ? [[Number(item.task_id), item.loss]] : []
++  ));
+ }
+diff --git a/src/lib/types.ts b/src/lib/types.ts
+index d0191df..2e29277 100644
+--- a/src/lib/types.ts
++++ b/src/lib/types.ts
+@@ -20,6 +20,9 @@ export interface PublicInfo {
+   sitename: string;
+   description: string;
+   theme_settings: ThemeSettings;
++  visitor_visibility?: Record<string, boolean>;
++  visitor_visibility_version?: string;
++  visitor_access?: boolean;
+ }
+ 
+ export interface MetricDefinition {
+@@ -30,10 +33,10 @@ export interface MetricDefinition {
+ export interface PingMetricTaskStats {
+   entity_id: string;
+   task_id: string;
+-  total: number;
+-  valid: number;
+-  loss: number;
+-  loss_approximate: boolean;
++  total?: number;
++  valid?: number;
++  loss?: number;
++  loss_approximate?: boolean;
+ }
+ 
+ export interface PingMetricStatsResponse {
+@@ -70,80 +73,65 @@ export interface NodeData {
+ 
+ /** Nested live stats returned by Komari 1.3.0+ public APIs. */
+ export interface NodeStats {
+-  cpu: { usage: number };
+-  ram: { used: number };
+-  load: { load1: number; load5: number; load15: number };
+-  disk: { used: number };
+-  network: {
+-    up: number;
+-    down: number;
+-    totalUp: number;
+-    totalDown: number;
++  cpu?: { usage?: number };
++  ram?: { used?: number };
++  load?: { load1: number; load5: number; load15: number };
++  disk?: { used?: number };
++  network?: {
++    up?: number;
++    down?: number;
++    totalUp?: number;
++    totalDown?: number;
+   };
+-  connections: { tcp: number; udp: number };
+-  uptime: number;
+-  process: number;
+-  message: string;
+-  updated_at: string;
++  connections?: { tcp: number; udp: number };
++  uptime?: number;
++  process?: number;
++  message?: string;
++  updated_at?: string;
+ }
+ 
+ /** Flattened live status used across UI */
+ export interface LiveStatus {
+-  time: string;
+-  cpu: number;
+-  ram: number;
+-  load: number;
+-  load5: number;
+-  load15: number;
+-  disk: number;
+-  net_in: number;
+-  net_out: number;
+-  net_total_up: number;
+-  net_total_down: number;
+-  process: number;
+-  connections: number;
+-  connections_udp: number;
+-  online: boolean;
+-  uptime: number;
+-  message: string;
++  time?: string;
++  cpu?: number;
++  ram?: number;
++  load?: number;
++  load5?: number;
++  load15?: number;
++  disk?: number;
++  net_in?: number;
++  net_out?: number;
++  net_total_up?: number;
++  net_total_down?: number;
++  process?: number;
++  connections?: number;
++  connections_udp?: number;
++  online?: boolean;
++  uptime?: number;
++  message?: string;
+ }
+ 
+ export type LiveStatusMap = Record<string, LiveStatus>;
+ 
+ /** Merged node for card rendering */
+-export interface DisplayNode extends NodeData {
+-  online: boolean;
+-  cpu: number;
+-  ram: number;
+-  disk: number;
+-  load: number;
+-  load5: number;
+-  load15: number;
+-  net_in: number;
+-  net_out: number;
+-  net_total_up: number;
+-  net_total_down: number;
+-  uptime: number;
+-  process: number;
+-  connections: number;
+-  connections_udp: number;
+-  message?: string;
++export interface DisplayNode extends NodeData, Omit<LiveStatus, "time"> {
+   updated_at_live?: string;
+ }
+ 
+ export interface HistoryRecord {
+   time: string;
+-  cpu: number;
+-  ram: number;
+-  disk: number;
+-  net_in: number;
+-  net_out: number;
++  cpu?: number;
++  ram?: number;
++  disk?: number;
++  net_in?: number;
++  net_out?: number;
+ }
+ 
+ export interface PingRecord {
+   task_id: number;
+   time: string;
+-  value: number;
++  value?: number;
++  loss?: number;
+ }
+ 
+ export interface PingTask {
+diff --git a/src/lib/websocket.ts b/src/lib/websocket.ts
+index 41878a7..a2fca17 100644
+--- a/src/lib/websocket.ts
++++ b/src/lib/websocket.ts
+@@ -1,19 +1,21 @@
+ import { convertNodeStatsToLiveStatus } from "./converters";
+ import type { LiveStatusMap, NodeStats } from "./types";
+ 
+-type Listener = (data: LiveStatusMap) => void;
++type Listener = (data: LiveStatusMap | null, version?: string) => void;
+ 
+ type LivePayload =
+   | {
+       status: "success";
+       data: {
+-        online: string[];
++        online?: string[];
+         data: Record<string, NodeStats>;
++        visitor_visibility_version?: string;
+       };
+     }
+   | {
+       status: "error";
+       error: string;
++      visitor_visibility_version?: string;
+     };
+ 
+ /**
+@@ -61,16 +63,22 @@ class LiveWebSocket {
+       };
+ 
+       socket.onmessage = (event) => {
++        if (this.ws !== socket || this.intentionalClose) return;
+         try {
+           const payload = JSON.parse(event.data as string) as LivePayload;
+ 
+           if (payload.status === "success") {
+-            const online = new Set(payload.data.online);
++            const online = payload.data.online ? new Set(payload.data.online) : undefined;
+             const map: LiveStatusMap = {};
+             for (const [uuid, stats] of Object.entries(payload.data.data)) {
+-              map[uuid] = convertNodeStatsToLiveStatus(stats, online.has(uuid));
++              map[uuid] = convertNodeStatsToLiveStatus(stats, online?.has(uuid));
+             }
+-            this.listeners.forEach((l) => l(map));
++            for (const uuid of online ?? []) {
++              if (!map[uuid]) map[uuid] = { online: true };
++            }
++            this.listeners.forEach((l) => l(map, payload.data.visitor_visibility_version));
++          } else {
++            this.listeners.forEach((l) => l(null, payload.visitor_visibility_version));
+           }
+         } catch (error) {
+           console.error("[ws] parse error:", error);
+@@ -78,10 +86,13 @@ class LiveWebSocket {
+       };
+ 
+       socket.onclose = () => {
+-        this.stopStatusUpdates();
+         if (this.ws === socket) {
++          this.stopStatusUpdates();
+           this.ws = null;
+-          if (!this.intentionalClose) this.scheduleReconnect();
++          if (!this.intentionalClose) {
++            this.listeners.forEach((l) => l(null));
++            this.scheduleReconnect();
++          }
+         }
+       };
+ 

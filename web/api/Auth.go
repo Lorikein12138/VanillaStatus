@@ -11,6 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/komari-monitor/komari/database/accounts"
 	"github.com/komari-monitor/komari/internal/config"
+	"github.com/komari-monitor/komari/internal/visibility"
 	"github.com/komari-monitor/komari/pkg/rpc"
 )
 
@@ -84,7 +85,7 @@ var publicPaths = []string{
 	"/api/oauth",
 	"/api/oauth_callback",
 	"/api/version",
-	"/api/recent",
+	"/api/rpc2",     // RPC dispatch applies private-site access per method
 	"/api/admin",    // 由 RequireRole 处理
 	"/api/clients/", // 由 RequireRole 处理
 	"/api/preview/", // 预览令牌校验后放行
@@ -95,7 +96,7 @@ var publicPaths = []string{
 func PrivateSiteMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		// 已认证用户直接放行
-		if GetRole(c) != RoleGuest {
+		if GetRole(c) == RoleAdmin {
 			c.Next()
 			return
 		}
@@ -117,19 +118,13 @@ func PrivateSiteMiddleware() gin.HandlerFunc {
 		}
 
 		// 非私有站点直接放行
-		privateSite, err := config.GetAs[bool](config.PrivateSiteKey, false)
+		allowed, err := visibility.Gate(GetPrincipal(c), HasTempAccess(c))
 		if err != nil {
 			RespondError(c, http.StatusInternalServerError, "Failed to get configuration.")
 			c.Abort()
 			return
 		}
-		if !privateSite {
-			c.Next()
-			return
-		}
-
-		// 临时访问许可
-		if hasTempAccess(c) {
+		if allowed {
 			c.Next()
 			return
 		}
@@ -139,16 +134,16 @@ func PrivateSiteMiddleware() gin.HandlerFunc {
 	}
 }
 
-func hasTempAccess(c *gin.Context) bool {
+func HasTempAccess(c *gin.Context) bool {
 	tempKey, err := c.Cookie("temp_key")
-	if err != nil {
+	if err != nil || tempKey == "" {
 		return false
 	}
-	allowKey, err := config.GetAs[string]("tempory_share_token", "")
+	allowKey, err := config.GetAs[string]("tempory_share_token")
 	if err != nil || allowKey == "" || tempKey != allowKey {
 		return false
 	}
-	expireAt, err := config.GetAs[int64]("tempory_share_token_expire_at", 0)
+	expireAt, err := config.GetAs[int64]("tempory_share_token_expire_at")
 	return err == nil && expireAt >= time.Now().Unix()
 }
 
@@ -179,7 +174,10 @@ func extractClientToken(c *gin.Context) string {
 }
 
 func isApiKeyValid(apiKey string) bool {
-	apiKeyConfig, err := config.GetAs[string](config.ApiKeyKey, "")
+	if !strings.HasPrefix(apiKey, "Bearer ") {
+		return false
+	}
+	apiKeyConfig, err := config.GetAs[string](config.ApiKeyKey)
 	if err != nil || len(apiKeyConfig) < 12 {
 		return false
 	}

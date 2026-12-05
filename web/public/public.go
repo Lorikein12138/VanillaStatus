@@ -195,6 +195,7 @@ func static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc), force
 
 	// 核心逻辑：渲染 Index.html
 	serveIndex := func(c *gin.Context) {
+		c.Header("Cache-Control", "no-store")
 		reqPath := c.Request.URL.Path
 		cfg := getConfig()
 

@@ -2,8 +2,9 @@ package jsonrpc
 
 import (
 	"context"
+	"strings"
 
-	"github.com/komari-monitor/komari/internal/config"
+	"github.com/komari-monitor/komari/internal/visibility"
 	"github.com/komari-monitor/komari/pkg/rpc"
 )
 
@@ -11,9 +12,12 @@ import (
 // 这些方法返回登录页渲染所需的元信息(站点配置、版本、当前登录态占位)。
 // 不在此白名单的 public:* 方法(如 getNodesInformation)会被私有站点拦截。
 var privateSiteLoginWhitelist = map[string]bool{
-	"public:getMe":              true,
-	"public:getPublicSettings":  true,
-	"public:getVersion":         true,
+	"public:getMe":             true,
+	"public:getPublicSettings": true,
+	"public:getVersion":        true,
+	"common:getMe":             true,
+	"common:getPublicInfo":     true,
+	"common:getVersion":        true,
 }
 
 // Dispatch 是所有传输入口的统一分发点：私有站点检查 → 权限校验 → 执行方法。
@@ -41,8 +45,14 @@ func Dispatch(ctx context.Context, meta *rpc.ContextMeta, req *rpc.JsonRpcReques
 	// 私有站点：未认证访客一律拒绝，但放行登录页所需的元信息接口(见 issue #567)。
 	// 持有有效临时分享许可(temp_key)的匿名访客同样放行，使「临时分析」分享链接在私有站点下可用；
 	// 后续 CheckPrincipal 仍会将匿名主体限制在 public:*(guest 角色)范围内，admin 方法不受影响。
-	if meta.Principal.Type == rpc.PrincipalAnonymous && !privateSiteLoginWhitelist[req.Method] && !meta.TempShareValid {
-		if privateSite, _ := config.GetAs[bool](config.PrivateSiteKey); privateSite {
+	method := req.Method
+	isAgentMethod := strings.HasPrefix(method, "client:") && meta.Principal.HasRole(rpc.RoleClient)
+	if !privateSiteLoginWhitelist[method] && !isAgentMethod {
+		allowed, err := visibility.Gate(meta.Principal, meta.TempShareValid)
+		if err != nil {
+			return rpc.ErrorResponse(req.ID, rpc.InternalError, "Failed to read site access settings", nil)
+		}
+		if !allowed {
 			return rpc.ErrorResponse(req.ID, rpc.PermissionDenied, "Private site enabled, please login first", nil)
 		}
 	}
@@ -53,7 +63,21 @@ func Dispatch(ctx context.Context, meta *rpc.ContextMeta, req *rpc.JsonRpcReques
 		return rpc.ErrorResponse(req.ID, rpc.PermissionDenied, "Permission denied", nil)
 	}
 
-	return rpc.CallWithContext(rpc.NewContextWithMeta(ctx, meta), req.ID, req.Method, req.Params)
+	ctx = rpc.NewContextWithMeta(ctx, meta)
+	if !monitoringMethods[method] {
+		return rpc.CallWithContext(ctx, req.ID, method, req.Params)
+	}
+	view, rpcErr := monitoringView(ctx)
+	if rpcErr != nil {
+		return rpcErr.ResponseWithID(req.ID)
+	}
+	response := rpc.CallWithContext(context.WithValue(ctx, monitoringKey{}, view), req.ID, method, req.Params)
+	if guard, ok := ctx.Value(publicationKey{}).(*monitoring); ok {
+		*guard = view
+	} else if response.Error == nil && !view.current(ctx) {
+		return rpc.ErrorResponse(req.ID, rpc.Unavailable, "Monitoring visibility changed. Retry the request.", nil)
+	}
+	return response
 }
 
 // OnInternalRequest 内部调用 RPC 方法（如服务端代码代发请求），仅携带权限分组。

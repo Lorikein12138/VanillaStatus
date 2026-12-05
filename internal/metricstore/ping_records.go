@@ -63,7 +63,7 @@ func writePingRecords(ctx context.Context, records []models.PingRecord) error {
 }
 
 // GetPingRecords returns legacy-shaped ping records, newest first.
-func GetPingRecords(ctx context.Context, clientUUID string, taskID int, start, end time.Time) ([]models.PingRecord, error) {
+func GetPingRecords(ctx context.Context, clientUUID string, taskID int, start, end time.Time, allowedIDs ...[]string) ([]models.PingRecord, error) {
 	s := GetStore()
 	if s == nil {
 		return nil, fmt.Errorf("metric store not enabled")
@@ -79,6 +79,8 @@ func GetPingRecords(ctx context.Context, clientUUID string, taskID int, start, e
 	}
 	if clientUUID != "" {
 		query.Entities.IDs = []string{clientUUID}
+	} else if len(allowedIDs) > 0 {
+		query.Entities = EntityScope{IDs: allowedIDs[0]}
 	}
 	if taskID >= 0 {
 		query.Tags = map[string]string{"task_id": fmt.Sprintf("%d", taskID)}

@@ -73,7 +73,7 @@ func SummarizePingRecords(recs []models.PingRecord) PingSummary {
 			ts.loss++
 			continue
 		}
-		if cs.min == 0 || r.Value < cs.min {
+		if cs.total-cs.loss == 1 || r.Value < cs.min {
 			cs.min = r.Value
 		}
 		if r.Value > cs.max {
@@ -81,7 +81,7 @@ func SummarizePingRecords(recs []models.PingRecord) PingSummary {
 		}
 		ts.valid++
 		ts.sum += r.Value
-		if ts.min == 0 || r.Value < ts.min {
+		if ts.valid == 1 || r.Value < ts.min {
 			ts.min = r.Value
 		}
 		if r.Value > ts.max {

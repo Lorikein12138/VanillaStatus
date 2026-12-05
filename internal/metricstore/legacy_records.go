@@ -18,6 +18,8 @@ import (
 type RecordQueryOptions struct {
 	MetricNames []string
 	MaxPoints   int
+	// EntityIDs optionally scopes an all-client query to an explicit allowlist.
+	EntityIDs []string
 }
 
 // GetRecordsByClientAndTime 从 metric store 查询记录并重构为 models.Record。
@@ -79,6 +81,9 @@ func getRecordsFromSeries(ctx context.Context, s *metric.Store, clientUUID strin
 	grouping := GroupMerged
 	if allEntities {
 		grouping = GroupEntity
+		if opts.EntityIDs != nil {
+			entities = EntityScope{IDs: opts.EntityIDs}
+		}
 	} else {
 		entities.IDs = []string{clientUUID}
 	}
@@ -231,7 +236,7 @@ func sortRecords(records []models.Record) {
 }
 
 // GetGPURecordsByClientAndTime 从 metric store 查询 GPU 记录
-func GetGPURecordsByClientAndTime(ctx context.Context, clientUUID string, start, end time.Time) ([]models.GPURecord, error) {
+func GetGPURecordsByClientAndTime(ctx context.Context, clientUUID string, start, end time.Time, selected ...string) ([]models.GPURecord, error) {
 	s := GetStore()
 	if s == nil {
 		return nil, fmt.Errorf("metric store not enabled")
@@ -239,6 +244,9 @@ func GetGPURecordsByClientAndTime(ctx context.Context, clientUUID string, start,
 
 	// 查询 GPU 相关指标（每设备利用率使用独立指标 gpu.device.usage）
 	gpuMetrics := []string{MetricGPUDeviceUsage, MetricGPUMem, MetricGPUMemTotal, MetricGPUTemp}
+	if len(selected) > 0 {
+		gpuMetrics = selected
+	}
 
 	// 按设备索引和时间组织数据
 	type gpuKey struct {

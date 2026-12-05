@@ -10,10 +10,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/komari-monitor/komari/database/clients"
 	"github.com/komari-monitor/komari/database/models"
-	"github.com/komari-monitor/komari/database/tasks"
 	"github.com/komari-monitor/komari/internal/metricstore"
+	"github.com/komari-monitor/komari/internal/visibility"
 	"github.com/komari-monitor/komari/pkg/metric"
 	"github.com/komari-monitor/komari/pkg/rpc"
 )
@@ -126,6 +125,10 @@ type publicPingMetricStatsResponse struct {
 }
 
 func publicListMetricDefinitions(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+	view, rpcErr := monitoringView(ctx)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
 	store := metricstore.GetStore()
 	if store == nil {
 		return nil, rpc.MakeError(rpc.InternalError, "metric store not initialized", nil)
@@ -136,6 +139,12 @@ func publicListMetricDefinitions(ctx context.Context, _ *rpc.JsonRpcRequest) (an
 	}
 	out := make([]metricDefinitionResponse, 0, len(defs))
 	for _, def := range defs {
+		if !view.metricAllowed(def.Name) {
+			continue
+		}
+		if !view.Admin {
+			def.Metadata = nil
+		}
 		out = append(out, metricDefinitionResponse{
 			Name:          def.Name,
 			Description:   metricDescriptionValue(def.Description),
@@ -169,10 +178,52 @@ func publicQueryMetrics(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc
 		return nil, rpc.MakeError(rpc.InvalidParams, "end must be after start", nil)
 	}
 
-	requestedEntityIDs := normalizeStringList(params.EntityIDs, []string{params.EntityID})
-	entityIDs, rpcErr := publicMetricEntityIDs(ctx, requestedEntityIDs)
+	view, rpcErr := monitoringView(ctx)
 	if rpcErr != nil {
 		return nil, rpcErr
+	}
+	requestedEntityIDs := normalizeStringList(params.EntityIDs, []string{params.EntityID})
+	entityIDs, rpcErr := view.metricEntityIDs(requestedEntityIDs)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+
+	series := make([]publicMetricSeries, 0)
+	result := func() map[string]any {
+		return map[string]any{
+			"start": start.UTC(), "end": end.UTC(), "server_downsample_default": true,
+			"default_points": defaultMetricQueryPoints, "series": series, "count": len(series),
+		}
+	}
+	if len(entityIDs) == 0 {
+		return result(), nil
+	}
+	var pingTasks map[string]models.PingTask
+	ordinaryKeys := make([]string, 0, len(metricKeys))
+	for _, key := range metricKeys {
+		if !view.metricAllowed(key) || !view.allowsMetricTags(key, params.Tags) {
+			continue
+		}
+		if !view.Admin && (key == metricstore.MetricPingLatency || key == metricstore.MetricPingLoss) {
+			if pingTasks == nil {
+				pingTasks, rpcErr = view.metricPingTasks()
+				if rpcErr != nil {
+					return nil, rpcErr
+				}
+			}
+			if key == metricstore.MetricPingLatency && !view.Allows("loss") {
+				items, err := view.latencyOnlySeries(ctx, entityIDs, pingTasks, params, start, end)
+				if err != nil {
+					return nil, err
+				}
+				series = append(series, items...)
+				continue
+			}
+		}
+		ordinaryKeys = append(ordinaryKeys, key)
+	}
+	if len(ordinaryKeys) == 0 {
+		return result(), nil
 	}
 
 	store := metricstore.GetStore()
@@ -186,8 +237,8 @@ func publicQueryMetrics(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc
 		maxPoints int
 		interval  time.Duration
 	}
-	loadSpecs := make([]metricLoadSpec, 0, len(metricKeys))
-	for _, metricKey := range metricKeys {
+	loadSpecs := make([]metricLoadSpec, 0, len(ordinaryKeys))
+	for _, metricKey := range ordinaryKeys {
 		maxPoints, err := resolveMetricMaxPoints(metricKey, params)
 		if err != nil {
 			return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
@@ -233,7 +284,6 @@ func publicQueryMetrics(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc
 	for _, filled := range loaded.Filled {
 		filledByMetric[filled.MetricName] = append(filledByMetric[filled.MetricName], filled)
 	}
-	series := make([]publicMetricSeries, 0, len(metricKeys)*maxInt(1, len(entityIDs)))
 	for _, spec := range loadSpecs {
 		def := definitions[spec.metricKey]
 		item := publicMetricSeries{
@@ -306,19 +356,24 @@ func publicQueryMetrics(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc
 				entitySeries = []publicMetricSeries{empty}
 			}
 			for _, split := range entitySeries {
+				if !view.Admin {
+					if split.MetricKey == metricstore.MetricPingLatency || split.MetricKey == metricstore.MetricPingLoss {
+						if task, ok := pingTasks[split.Tags["task_id"]]; !ok || !task.AppliesToClient(entityID) {
+							continue
+						}
+					}
+					split.Tags = view.publicMetricTags(split.MetricKey, split.Tags)
+					for i := range split.Points {
+						split.Points[i].Tags = view.publicMetricTags(split.MetricKey, split.Points[i].Tags)
+						split.Points[i].Labels = nil
+					}
+				}
 				series = append(series, split)
 			}
 		}
 	}
 
-	return map[string]any{
-		"start":                     start.UTC(),
-		"end":                       end.UTC(),
-		"server_downsample_default": true,
-		"default_points":            defaultMetricQueryPoints,
-		"series":                    series,
-		"count":                     len(series),
-	}, nil
+	return result(), nil
 }
 
 // metricQueryRPCError keeps invalid requests separate from storage/cancellation failures.
@@ -393,12 +448,16 @@ func publicGetPingMetricStats(ctx context.Context, req *rpc.JsonRpcRequest) (any
 		return nil, rpc.MakeError(rpc.InvalidParams, "end must be after start", nil)
 	}
 
-	requestedEntities := normalizeStringList(params.EntityIDs, []string{firstNonEmpty(params.EntityID, params.UUID)})
-	entityIDs, rpcErr := publicMetricEntityIDs(ctx, requestedEntities)
+	view, rpcErr := monitoringView(ctx)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
-	if len(entityIDs) == 0 {
+	requestedEntities := normalizeStringList(params.EntityIDs, []string{firstNonEmpty(params.EntityID, params.UUID)})
+	entityIDs, rpcErr := view.metricEntityIDs(requestedEntities)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	if len(entityIDs) == 0 || !view.AllowsAny("latency", "loss") {
 		return publicPingMetricStatsResponse{
 			Start: start.UTC(),
 			End:   end.UTC(),
@@ -412,15 +471,18 @@ func publicGetPingMetricStats(ctx context.Context, req *rpc.JsonRpcRequest) (any
 		return nil, rpc.MakeError(rpc.InternalError, "metric store not initialized", nil)
 	}
 
-	taskList, err := tasks.GetAllPingTasks()
-	if err != nil {
-		return nil, rpc.MakeError(rpc.InternalError, "Failed to fetch ping tasks: "+err.Error(), nil)
-	}
-	taskMap := make(map[string]models.PingTask, len(taskList))
-	for _, task := range taskList {
-		taskMap[strconv.FormatUint(uint64(task.Id), 10)] = task
+	taskMap, rpcErr := view.metricPingTasks()
+	if rpcErr != nil {
+		return nil, rpcErr
 	}
 	taskFilter := normalizePingMetricTaskIDs(params.TaskID, params.TaskIDs)
+	if !view.Allows("latency") || !view.Allows("loss") {
+		stats, err := view.singlePingMetricStats(ctx, entityIDs, taskMap, taskFilter, start, end)
+		if err != nil {
+			return nil, rpc.MakeError(rpc.InternalError, "Failed to query ping stats: "+err.Error(), nil)
+		}
+		return visibility.Object{"start": start.UTC(), "end": end.UTC(), "stats": stats, "count": len(stats)}, nil
+	}
 
 	maxPoints := params.MaxPoints
 	if maxPoints <= 0 {
@@ -433,7 +495,14 @@ func publicGetPingMetricStats(ctx context.Context, req *rpc.JsonRpcRequest) (any
 	}
 	stats := make([]publicPingMetricTaskStats, 0)
 	for _, entityID := range entityIDs {
-		stats = append(stats, publicPingStatsFromAggregateGroups(entityID, groupsByEntity[entityID], taskMap, taskFilter)...)
+		for _, stat := range publicPingStatsFromAggregateGroups(entityID, groupsByEntity[entityID], taskMap, taskFilter) {
+			if !view.Admin {
+				if task, ok := taskMap[stat.TaskID]; !ok || !task.AppliesToClient(entityID) {
+					continue
+				}
+			}
+			stats = append(stats, stat)
+		}
 	}
 
 	sort.Slice(stats, func(i, j int) bool {
@@ -563,40 +632,6 @@ func clonePublicMetricTags(tags map[string]string) map[string]string {
 		out[key] = value
 	}
 	return out
-}
-
-func publicMetricEntityIDs(ctx context.Context, requested []string) ([]string, *rpc.JsonRpcError) {
-	allClients, err := clients.GetAllClientBasicInfo()
-	if err != nil {
-		return nil, rpc.MakeError(rpc.InternalError, "Failed to retrieve client information: "+err.Error(), nil)
-	}
-	isLogin := isLoginFromCtx(ctx)
-	hidden := make(map[string]bool, len(allClients))
-	visible := make(map[string]bool, len(allClients))
-	var allVisible []string
-	for _, client := range allClients {
-		if client.Hidden {
-			hidden[client.UUID] = true
-		}
-		if client.Hidden && !isLogin {
-			continue
-		}
-		visible[client.UUID] = true
-		allVisible = append(allVisible, client.UUID)
-	}
-	if len(requested) == 0 {
-		return allVisible, nil
-	}
-	out := make([]string, 0, len(requested))
-	for _, entityID := range requested {
-		if hidden[entityID] && !isLogin {
-			continue
-		}
-		if visible[entityID] || !hidden[entityID] {
-			out = append(out, entityID)
-		}
-	}
-	return out, nil
 }
 
 func normalizeStringList(groups ...[]string) []string {

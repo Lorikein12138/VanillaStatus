@@ -1,0 +1,2191 @@
+diff --git a/src/components/DetailsGrid.tsx b/src/components/DetailsGrid.tsx
+index abc08ee..36a98c3 100644
+--- a/src/components/DetailsGrid.tsx
++++ b/src/components/DetailsGrid.tsx
+@@ -1,3 +1,4 @@
++import { useVisitorVisibility } from "@/contexts/PublicInfoContext";
+ import { memo } from "react";
+ import { useTranslation } from "react-i18next";
+ import { UpDownStack } from "./UpDownStack";
+@@ -57,6 +58,7 @@ export const DetailsGrid = memo(({
+   liveRecord,
+ }: DetailsGridProps) => {
+   const { t } = useTranslation();
++  const allows = useVisitorVisibility();
+ 
+   const nodeListContext = useNodeList(false);
+   const { live_data, showCallout } = useLiveData();
+@@ -80,6 +82,7 @@ export const DetailsGrid = memo(({
+   const liveText = (value: () => string, chars: number) =>
+     liveLoading ? skeletonText(chars) : value();
+ 
++  const format = (value?: number) => typeof value === "number" && Number.isFinite(value) ? formatBytes(value) : "—";
+   return (
+     // 卡片内边距与字段之间都是 block（Card size 2 = --space-4），与图表卡一致
+     <Container
+@@ -92,7 +95,7 @@ export const DetailsGrid = memo(({
+           align === "center" ? "justify-between" : ""
+         }`}
+       >
+-        <motion.div
++        {allows("hardware") && <motion.div
+           className="km-details-item md:w-128 flex-[0_0_calc(50%-var(--space-4)/2)]"
+           {...itemMotion(0)}
+         >
+@@ -100,31 +103,31 @@ export const DetailsGrid = memo(({
+             up="CPU"
+             down={node ? `${node.cpu_name} (x${node.cpu_cores})` : skeletonText(22)}
+           />
+-        </motion.div>
+-        <motion.label
++        </motion.div>}
++        {(allows("arch") || allows("hardware")) && <motion.label
+           className={`km-details-item flex flex-wrap gap-2 gap-x-km-page flex-[0_0_calc(50%-var(--space-4)/2)] ${
+             align === "center" ? "justify-end" : ""
+           }`}
+           {...itemMotion(1)}
+         >
+-          <UpDownStack
++          {allows("arch") && <UpDownStack
+             up={t("admin.nodeDetail.arch")}
+             down={nodeText(node?.arch, 5)}
+-          />
++          />}
+ 
+-          <UpDownStack
++          {allows("hardware") && <UpDownStack
+             up={t("nodeCard.virtualization")}
+             align={stackAlign}
+             down={nodeText(node?.virtualization, 4)}
+-          />
+-        </motion.label>
+-        <motion.div
++          />}
++        </motion.label>}
++        {allows("hardware") && <motion.div
+           className="km-details-item flex-[0_0_calc(50%-var(--space-4)/2)]"
+           {...itemMotion(2)}
+         >
+           <UpDownStack up="GPU" down={nodeText(node?.gpu_name, 8)} />
+-        </motion.div>
+-        <motion.div
++        </motion.div>}
++        {allows("os") && <motion.div
+           className={`km-details-item flex flex-col gap-0 flex-[0_0_calc(50%-var(--space-4)/2)] ${
+             align === "center" ? "items-end text-right" : "items-start"
+           }`}
+@@ -137,9 +140,9 @@ export const DetailsGrid = memo(({
+           <label className="text-xs text-muted-foreground opacity-75">
+             {t("nodeCard.kernelVersion")}: {nodeText(node?.kernel_version, 6)}
+           </label>
+-        </motion.div>
++        </motion.div>}
+ 
+-        <motion.div
++        {(allows("net_up") || allows("net_down")) && <motion.div
+           className="km-details-item md:w-64 w-full flex-[0_0_calc(50%-var(--space-4)/2)]"
+           {...itemMotion(4)}
+         >
+@@ -147,13 +150,13 @@ export const DetailsGrid = memo(({
+             <UpDownStack
+               up={t("nodeCard.networkSpeed")}
+               down={liveText(
+-                () => ` ↑ ${formatBytes(currentRecord?.network.up || 0)}/s ↓ ${formatBytes(currentRecord?.network.down || 0)}/s`,
++                () => [allows("net_up") ? "↑ " + format(currentRecord?.network?.up) + "/s" : "", allows("net_down") ? "↓ " + format(currentRecord?.network?.down) + "/s" : ""].filter(Boolean).join(" "),
+                 22,
+               )}
+             />
+           </Skeletonize>
+-        </motion.div>
+-        <motion.div
++        </motion.div>}
++        {(allows("net_total_up") || allows("net_total_down")) && <motion.div
+           className="km-details-item flex-[0_0_calc(50%-var(--space-4)/2)]"
+           {...itemMotion(5)}
+         >
+@@ -162,13 +165,13 @@ export const DetailsGrid = memo(({
+               up={t("nodeCard.totalTraffic")}
+               align={stackAlign}
+               down={liveText(
+-                () => `↑ ${formatBytes(currentRecord?.network.totalUp || 0)} ↓ ${formatBytes(currentRecord?.network.totalDown || 0)}`,
++                () => [allows("net_total_up") ? "↑ " + format(currentRecord?.network?.totalUp) : "", allows("net_total_down") ? "↓ " + format(currentRecord?.network?.totalDown) : ""].filter(Boolean).join(" "),
+                 20,
+               )}
+             />
+           </Skeletonize>
+-        </motion.div>
+-        <motion.div
++        </motion.div>}
++        {allows("hardware") && <motion.div
+           className="km-details-item md:w-70 w-full flex-[0_0_calc(50%-var(--space-4)/2)]"
+           {...itemMotion(6)}
+         >
+@@ -176,8 +179,8 @@ export const DetailsGrid = memo(({
+             up={t("nodeCard.ram")}
+             down={node ? formatBytes(node.mem_total || 0) : skeletonText(7)}
+           />
+-        </motion.div>
+-        <motion.div
++        </motion.div>}
++        {allows("hardware") && <motion.div
+           className="km-details-item flex-[0_0_calc(50%-var(--space-4)/2)]"
+           {...itemMotion(7)}
+         >
+@@ -186,8 +189,8 @@ export const DetailsGrid = memo(({
+             align={stackAlign}
+             down={node ? formatBytes(node.swap_total || 0) : skeletonText(7)}
+           />
+-        </motion.div>
+-        <motion.div
++        </motion.div>}
++        {allows("hardware") && <motion.div
+           className="km-details-item md:w-64 w-full flex-[0_0_calc(50%-var(--space-4)/2)]"
+           {...itemMotion(8)}
+         >
+@@ -195,9 +198,9 @@ export const DetailsGrid = memo(({
+             up={t("nodeCard.disk")}
+             down={node ? formatBytes(node.disk_total || 0) : skeletonText(7)}
+           />
+-        </motion.div>
++        </motion.div>}
+         <div className="flex-[0_0_calc(50%-var(--space-4)/2)]" />
+-        <motion.div
++        {allows("uptime") && <motion.div
+           className="km-details-item flex-[0_0_calc(50%-var(--space-4)/2)]"
+           {...itemMotion(9)}
+         >
+@@ -205,13 +208,13 @@ export const DetailsGrid = memo(({
+             <UpDownStack
+               up={t("nodeCard.uptime")}
+               down={liveText(
+-                () => (currentRecord?.uptime ? formatUptime(currentRecord.uptime, t) : "-"),
++                () => (currentRecord?.uptime !== undefined ? formatUptime(currentRecord.uptime, t) : "-"),
+                 10,
+               )}
+             />
+           </Skeletonize>
+-        </motion.div>
+-        <motion.label
++        </motion.div>}
++        {allows("online") && <motion.label
+           className={`km-details-item flex flex-wrap gap-2 flex-[0_0_calc(50%-var(--space-4)/2)] ${
+             align === "center" ? "justify-end" : ""
+           }`}
+@@ -231,7 +234,7 @@ export const DetailsGrid = memo(({
+                   : "-"}
+             </Text>
+           </Flex>
+-        </motion.label>
++        </motion.label>}
+       </div>
+       </Skeletonize>
+     </Container>
+diff --git a/src/components/Node.tsx b/src/components/Node.tsx
+index bca38a1..e81fefa 100644
+--- a/src/components/Node.tsx
++++ b/src/components/Node.tsx
+@@ -29,6 +29,7 @@ import { StatusFeedback } from "@/components/motion";
+ import { useKmReducedMotion } from "@/components/motion/MotionProvider";
+ import { Skeletonize, skeletonText } from "@/components/ui/skeleton";
+ import { useViewTransitionActive } from "@/lib/viewTransitionState";
++import { useVisitorVisibility } from "@/contexts/PublicInfoContext";
+ import { preloadInstancePage } from "./preloadInstancePage";
+ 
+ interface NodeProps {
+@@ -52,6 +53,7 @@ interface NodeProps {
+ const Node = React.memo(
+   ({ basic, live, online, isMobile, showIpTagsInCard, liveLoading = false, orderSettled = true, layoutDependency, index = 0, ref }: NodeProps) => {
+   const [t] = useTranslation();
++  const allows = useVisitorVisibility();
+   /*
+     进场参数只在挂载时取一次（Staging）：
+     - 错峰延迟用挂载时的序号；之后排序变化不会让 animate 的 delay 跟着变。
+@@ -95,10 +97,6 @@ const Node = React.memo(
+     ? (liveData.disk.used / basic.disk_total) * 100
+     : 0;
+ 
+-  const uploadSpeed = formatBytes(liveData.network.up);
+-  const downloadSpeed = formatBytes(liveData.network.down);
+-  const totalUpload = formatBytes(liveData.network.totalUp);
+-  const totalDownload = formatBytes(liveData.network.totalDown);
+   // 小骨架：只包住数值本身，标签和布局照常渲染；live 到达时同一批 DOM 上条淡出、数字淡入。
+   // 加载中渲染等宽空白（skeletonText），骨架浮现前的 150ms 里也不会露出「0 B」之类的假数值
+   const sk = (node: React.ReactNode, chars = 8) => (
+@@ -106,6 +104,14 @@ const Node = React.memo(
+       {liveLoading ? skeletonText(chars) : node}
+     </Skeletonize>
+   );
++  const hasSample = (value?: number) => typeof value === "number" && Number.isFinite(value);
++  const format = (value: number) => hasSample(value) ? formatBytes(value) : "—";
++  const trafficParts = [allows("net_total_up") ? "↑ " + format(liveData.network.totalUp) : "",
++    allows("net_total_down") ? "↓ " + format(liveData.network.totalDown) : ""].filter(Boolean).join("  ");
++  const speedParts = [allows("net_up") ? "↑ " + format(liveData.network.up) + "/s" : "",
++    allows("net_down") ? "↓ " + format(liveData.network.down) + "/s" : ""].filter(Boolean).join("  ");
++  const showTrafficRatio = allows("traffic_ratio") && basic.traffic_limit > 0 &&
++    hasSample(liveData.network.totalUp) && hasSample(liveData.network.totalDown);
+   //const totalTraffic = formatBytes(liveData.network.totalUp + liveData.network.totalDown);
+   return (
+     <motion.div
+@@ -145,7 +151,7 @@ const Node = React.memo(
+           <Flex direction="column" gap="2">
+           <Flex justify="between" align="center">
+             <Flex justify="start" align="center" style={{ flex: 1, minWidth: 0 }} className="km-node-region">
+-              <Flag flag={basic.region} />
++              {allows("region") && <Flag flag={basic.region} />}
+               <Link
+                 to={`/instance/${basic.uuid}`}
+                 style={{ flex: 1, minWidth: 0 }}
+@@ -185,7 +191,7 @@ const Node = React.memo(
+                   >
+                     {basic.name}
+                   </Text>
+-                  <Text
++                  {allows("uptime") && <Text
+                     color="gray"
+                     hidden={!isMobile}
+                     style={{
+@@ -194,8 +200,8 @@ const Node = React.memo(
+                     }}
+                     className="text-sm"
+                   >
+-                    {sk(formatUptime(liveData.uptime, t), 8)}
+-                  </Text>
++                    {sk(hasSample(liveData.uptime) ? formatUptime(liveData.uptime, t) : "—", 8)}
++                  </Text>}
+                   <PriceTags
+                     hidden={isMobile}
+                     price={basic.price}
+@@ -225,7 +231,7 @@ const Node = React.memo(
+                   </motion.span>
+                 )}
+               </AnimatePresence>
+-              <MiniPingChartFloat
++              {allows("latency") && <MiniPingChartFloat
+                 uuid={basic.uuid}
+                 hours={24}
+                 trigger={
+@@ -238,9 +244,9 @@ const Node = React.memo(
+                     <TrendingUp size="14" />
+                   </IconButton>
+                 }
+-              />
++              />}
+               {/* live 未到时不先显示「离线」再翻成「在线」：灰色徽标 + 骨架文字，到达后弹出真实状态 */}
+-              <StatusFeedback state={liveLoading ? "loading" : online}>
++              {allows("online") && <StatusFeedback state={liveLoading ? "loading" : online}>
+                 <Badge
+                   color={liveLoading ? "gray" : online ? "green" : "red"}
+                   variant="soft"
+@@ -256,142 +262,84 @@ const Node = React.memo(
+                     t("nodeCard.offline")
+                   )}
+                 </Badge>
+-              </StatusFeedback>
++              </StatusFeedback>}
+             </Flex>
+           </Flex>
+ 
+           <Separator size="4" />
+ 
+           <Flex direction="column" gap="2">
+-            <Flex justify="between" hidden={isMobile}>
++            {(allows("os") || allows("arch")) && <Flex justify="between" hidden={isMobile}>
+               <Text size="2" color="gray">
+                 OS
+               </Text>
+               <Flex align="center">
+-                <img
++                {allows("os") && <img
+                   src={osImage}
+                   alt={basic.os}
+                   loading="lazy"
+                   decoding="async"
+                   className="w-5 h-5 mr-2"
+-                />
++                />}
+                 <Text size="2">
+-                  {osName} / {basic.arch}
++                  {[allows("os") ? osName : "", allows("arch") ? basic.arch : ""].filter(Boolean).join(" / ")}
+                 </Text>
+               </Flex>
+-            </Flex>
++            </Flex>}
+             {/*
+               每个指标的「名称行 + 进度条 + (x / y) 附注」是一组（inline），指标之间与卡片其它行一致（group）。
+               窄屏三个指标横排，彼此之间 block。
+             */}
+             <Flex className="md:flex-col flex-row md:gap-km-group gap-km-block">
+               {/* CPU Usage */}
+-              <UsageBar label={t("admin.nodeDetail.cpu")} value={liveData.cpu.usage} loading={liveLoading} />
+-
+-              {/* Memory Usage */}
+-              <Flex direction="column" gap="1" className="w-full">
+-                <UsageBar label={t("nodeCard.ram")} value={memoryUsagePercent} loading={liveLoading} />
+-                <Text className="md:block hidden" size="1" color="gray">
+-                  ({sk(formatBytes(liveData.ram.used), 4)} / {formatBytes(basic.mem_total)}
+-                  )
+-                </Text>
+-              </Flex>
++              {allows("cpu") && (liveLoading || hasSample(liveData.cpu.usage) ? <UsageBar label={t("admin.nodeDetail.cpu")} value={liveData.cpu.usage} loading={liveLoading} /> : <Text size="2">CPU —</Text>)}
+ 
+-              {/* Disk Usage */}
+-              <Flex direction="column" gap="1" className="w-full">
+-                <UsageBar label={t("nodeCard.disk")} value={diskUsagePercent} loading={liveLoading} />
+-                <Text size="1" className="md:block hidden" color="gray">
+-                  ({sk(formatBytes(liveData.disk.used), 4)} /{" "}
+-                  {formatBytes(basic.disk_total)})
+-                </Text>
+-              </Flex>
++              {allows("memory") && <Flex direction="column" gap="1" className="w-full">
++                {allows("hardware") && (liveLoading || hasSample(liveData.ram.used)) && basic.mem_total > 0
++                  ? <UsageBar label={t("nodeCard.ram")} value={memoryUsagePercent} loading={liveLoading} />
++                  : <Text size="2">{t("nodeCard.ram")} {sk(format(liveData.ram.used))}</Text>}
++                {allows("hardware") && basic.mem_total > 0 && <Text size="1" color="gray">
++                  ({sk(format(liveData.ram.used))} / {format(basic.mem_total)})
++                </Text>}
++              </Flex>}
++              {allows("disk") && <Flex direction="column" gap="1" className="w-full">
++                {allows("hardware") && (liveLoading || hasSample(liveData.disk.used)) && basic.disk_total > 0
++                  ? <UsageBar label={t("nodeCard.disk")} value={diskUsagePercent} loading={liveLoading} />
++                  : <Text size="2">{t("nodeCard.disk")} {sk(format(liveData.disk.used))}</Text>}
++                {allows("hardware") && basic.disk_total > 0 && <Text size="1" color="gray">
++                  ({sk(format(liveData.disk.used))} / {format(basic.disk_total)})
++                </Text>}
++              </Flex>}
+             </Flex>
+-            {basic.traffic_limit > 0 ? (
+-              <Flex justify="between" hidden={isMobile} direction="column" gap="1">
+-                <UsageBar
+-                  label={t("nodeCard.totalTraffic")}
+-                  value={getTrafficPercentage(
+-                    liveData.network.totalUp,
+-                    liveData.network.totalDown,
+-                    basic.traffic_limit,
+-                    basic.traffic_limit_type ?? "sum",
+-                  )}
+-                  max={Infinity}
+-                  loading={liveLoading}
+-                />
+-                <Flex wrap="nowrap" justify="between">
+-                  <Text size="1" className="md:block hidden" color="gray">
+-                    {sk(<>↑ {totalUpload} ↓ {totalDownload}</>, 14)}
+-                  </Text>
+-                  <Text size="1" className="md:block hidden" color="gray">
+-                    {basic.traffic_limit_type &&
+-                      basic.traffic_limit_type.charAt(0).toUpperCase() +
+-                        basic.traffic_limit_type.slice(1)}
+-                    ({formatBytes(basic.traffic_limit)})
+-                  </Text>
+-                </Flex>
+-              </Flex>
+-            ) : (
+-              <Flex justify="between" hidden={isMobile}>
+-                <Text size="2" color="gray">
+-                  {t("nodeCard.totalTraffic")}
+-                </Text>
+-                <Text size="2">
+-                  {sk(<>↑ {totalUpload} ↓ {totalDownload}</>, 14)}
+-                </Text>
+-              </Flex>
+-            )}
+-
+-            <Flex justify="between" hidden={isMobile}>
+-              <Text size="2" color="gray" className="flex items-center">
+-                {t("nodeCard.networkSpeed")}
+-              </Text>
+-              <Text size="2">
+-                {sk(<>↑ {uploadSpeed}/s ↓ {downloadSpeed}/s</>, 14)}
+-              </Text>
+-            </Flex>
+-
+-            <Flex justify="between" gap="2" hidden={!isMobile}>
+-              <Text size="2">{t("nodeCard.networkSpeed")}</Text>
+-              <Text size="2">
+-                {sk(<>↑ {uploadSpeed}/s ↓ {downloadSpeed}/s</>, 14)}
+-              </Text>
+-            </Flex>
+-            <Flex justify="between" gap="2" hidden={!isMobile}>
+-              <Text size="2">{t("nodeCard.totalTraffic")}</Text>
+-              <Flex direction="column">
+-                <Text size="2">
+-                  {sk(<>↑ {totalUpload} ↓ {totalDownload}</>, 14)}
+-                </Text>
+-              </Flex>
+-            </Flex>
+-            {basic.traffic_limit > 0 && isMobile && (
+-              <UsageBar
+-                label={`${basic.traffic_limit_type && basic.traffic_limit_type.charAt(0).toUpperCase() + basic.traffic_limit_type.slice(1)}(${formatBytes(basic.traffic_limit)})`}
+-                max={Infinity}
+-                value={getTrafficPercentage(
+-                  liveData.network.totalUp,
+-                  liveData.network.totalDown,
+-                  basic.traffic_limit,
+-                  basic.traffic_limit_type ?? "sum",
+-                )}
+-                loading={liveLoading}
+-              />
+-            )}
+-            <Flex justify="between" hidden={isMobile}>
++            {trafficParts && <Flex justify="between">
++              <Text size="2" color="gray">{t("nodeCard.totalTraffic")}</Text>
++              <Text size="2">{sk(trafficParts, 14)}</Text>
++            </Flex>}
++            {showTrafficRatio && <UsageBar label={t("visitorVisibility.fields.traffic_ratio")}
++              value={getTrafficPercentage(liveData.network.totalUp, liveData.network.totalDown, basic.traffic_limit, basic.traffic_limit_type ?? "sum")}
++              max={Infinity} loading={liveLoading} />}
++            {allows("traffic_limit") && basic.traffic_limit > 0 && <Flex justify="between">
++              <Text size="2" color="gray">{t("visitorVisibility.fields.traffic_limit")}</Text>
++              <Text size="2">{format(basic.traffic_limit)}</Text>
++            </Flex>}
++            {speedParts && <Flex justify="between">
++              <Text size="2" color="gray">{t("nodeCard.networkSpeed")}</Text>
++              <Text size="2">{sk(speedParts, 14)}</Text>
++            </Flex>}
++            {allows("uptime") && <Flex justify="between" hidden={isMobile}>
+               <Text size="2" color="gray">
+                 {t("nodeCard.uptime")}
+               </Text>
+               {liveLoading ? (
+                 <Text size="2">{sk(null, 10)}</Text>
+-              ) : online ? (
++              ) : online && hasSample(liveData.uptime) ? (
+                 <Text size="2">{formatUptime(liveData.uptime, t)}</Text>
+               ) : (
+                 <Text size="2" color="gray">
+                   -
+                 </Text>
+               )}
+-            </Flex>
++            </Flex>}
+           </Flex>
+             <PriceTags
+               hidden={!isMobile}
+diff --git a/src/components/NodeDisplay.tsx b/src/components/NodeDisplay.tsx
+index a603a01..309edc1 100644
+--- a/src/components/NodeDisplay.tsx
++++ b/src/components/NodeDisplay.tsx
+@@ -8,6 +8,7 @@ import {
+ } from "@radix-ui/themes";
+ import { Search, Grid3X3, Table2, X } from "lucide-react";
+ import { useTranslation } from "react-i18next";
++import { useVisitorVisibility } from "@/contexts/PublicInfoContext";
+ import { useLocalStorage } from "@/hooks/useLocalStorage";
+ import type { NodeBasicInfo } from "@/contexts/NodeListContext";
+ import type { LiveData } from "../types/LiveData";
+@@ -63,15 +64,17 @@ const NodeDisplay: React.FC<NodeDisplayProps> = ({
+   liveLoading = false,
+ }) => {
+   const [t] = useTranslation();
++  const allows = useVisitorVisibility();
+   const [viewMode, setViewMode] = useLocalStorage<ViewMode>(
+     "nodeViewMode",
+     "grid",
+   );
+   const [searchTerm, setSearchTerm] = useState("");
+-  const [selectedGroup, setSelectedGroup] = useLocalStorage<string>(
++  const [storedGroup, setSelectedGroup] = useLocalStorage<string>(
+     "nodeSelectedGroup",
+     "all",
+   );
++  const selectedGroup = allows("group") ? storedGroup : "all";
+   const searchRef = useRef<HTMLInputElement>(null);
+   const derivedOnlineSet = useMemo(
+     () => new Set(liveData?.online ?? []),
+@@ -91,7 +94,7 @@ const NodeDisplay: React.FC<NodeDisplayProps> = ({
+   }, [nodes]);
+ 
+   // 判断是否显示分组选择器
+-  const showGroupSelector = groups.length >= 1;
++  const showGroupSelector = allows("group") && groups.length >= 1;
+ 
+   // 键盘快捷键支持
+   useEffect(() => {
+@@ -128,26 +131,26 @@ const NodeDisplay: React.FC<NodeDisplayProps> = ({
+     return result.filter((node) => {
+       // 基本信息搜索
+       const basicMatch =
+-        node.name.toLowerCase().includes(term) ||
+-        node.os.toLowerCase().includes(term) ||
+-        node.arch.toLowerCase().includes(term);
++        (allows("name") && node.name.toLowerCase().includes(term)) ||
++        (allows("os") && node.os.toLowerCase().includes(term)) ||
++        (allows("arch") && node.arch.toLowerCase().includes(term));
+ 
+       // 地区搜索（支持emoji和地区名称）
+-      const regionMatch = isRegionMatch(node.region, term);
++      const regionMatch = allows("region") && isRegionMatch(node.region, term);
+ 
+       // 价格搜索（如果输入数字）
+       const priceMatch =
+-        !isNaN(Number(term)) && node.price.toString().includes(term);
++        allows("price") && !isNaN(Number(term)) && node.price?.toString().includes(term);
+ 
+       // 状态搜索
+       const isOnline = onlineSet.has(node.uuid);
+       const statusMatch =
+-        ((term === "online" || term === "在线") && isOnline) ||
+-        ((term === "offline" || term === "离线") && !isOnline);
++        allows("online") && (((term === "online" || term === "在线") && isOnline) ||
++        ((term === "offline" || term === "离线") && !isOnline));
+ 
+       return basicMatch || regionMatch || priceMatch || statusMatch;
+     });
+-  }, [nodes, searchTerm, onlineSet, selectedGroup]);
++  }, [nodes, searchTerm, onlineSet, selectedGroup, allows]);
+ 
+   /*
+     舞台高度：只在「换了显示内容」（加载完成、视图切换、筛选、空态）之后的一小段时间里
+@@ -364,7 +367,7 @@ const NodeDisplay: React.FC<NodeDisplayProps> = ({
+               </Text>
+             ) : (
+               <Text size="2" color="gray">
+-                {selectedGroup === "all"
++                {!allows("online") ? t("search.results", { count: filteredNodes.length, total: nodes.length }) : selectedGroup === "all"
+                   ? t("nodeCard.totalNodes", {
+                       total: nodes.length,
+                       online: liveData?.online?.length || 0,
+diff --git a/src/components/NodeTable.tsx b/src/components/NodeTable.tsx
+index 4f6ad8f..08ccdb9 100644
+--- a/src/components/NodeTable.tsx
++++ b/src/components/NodeTable.tsx
+@@ -20,6 +20,7 @@ import { preloadInstancePage } from "./preloadInstancePage";
+ import { formatBytes } from "@/utils/unitHelper";
+ import UsageBar from "./UsageBar";
+ import Flag from "./Flag";
++import { useVisitorVisibility } from "@/contexts/PublicInfoContext";
+ import PriceTags from "./PriceTags";
+ import Tips from "./ui/tips";
+ import { DetailsGrid } from "./DetailsGrid";
+@@ -76,8 +77,15 @@ const LIVE_SORT_FIELDS = new Set<SortField>([
+   "totalDown",
+ ]);
+ 
++const sortVisibility: { [field in SortField]: string } = {
++  name: "name", os: "os", status: "online", cpu: "cpu", ram: "memory", disk: "disk",
++  price: "price", networkUp: "net_up", networkDown: "net_down", totalUp: "net_total_up", totalDown: "net_total_down",
++};
++
+ const NodeTable: React.FC<NodeTableProps> = ({ nodes, liveData, onlineSet, liveLoading = false }) => {
+   const [t] = useTranslation();
++  const allows = useVisitorVisibility();
++  const billingInfo = ["price", "currency", "billing_cycle", "expired_at", "tags"].some(allows);
+   const { navigate: navigateWithTransition } = useViewTransitionNavigate();
+   const { publicInfo, isLoading: publicInfoLoading } = usePublicInfo();
+   // 默认顺序依赖实时状态和「离线节点位置」设置：首次定序瞬时完成，之后的重排才补位
+@@ -143,7 +151,7 @@ const NodeTable: React.FC<NodeTableProps> = ({ nodes, liveData, onlineSet, liveL
+   // 排序节点函数
+   const sortedNodes = useMemo(() => [...nodes].sort((a, b) => {
+     // 如果没有排序字段或为默认排序，使用原来的排序逻辑
+-    if (!sortState.field || sortState.order === "default") {
++    if (!sortState.field || sortState.order === "default" || !allows(sortVisibility[sortState.field])) {
+       // 遵循后台离线节点位置设置（First/Keep/Last），再按权重排序
+       return compareNodesByStatus(a, b, onlineSet, offlineServerPosition);
+     }
+@@ -217,7 +225,7 @@ const NodeTable: React.FC<NodeTableProps> = ({ nodes, liveData, onlineSet, liveL
+     }
+ 
+     return sortState.order === "desc" ? -comparison : comparison;
+-  }), [nodes, onlineSet, sortLiveData, offlineServerPosition, sortState]);
++  }), [nodes, onlineSet, sortLiveData, offlineServerPosition, sortState, allows]);
+ 
+   const handleNavigateInstance = useCallback(
+     (uuid: string) => {
+@@ -236,15 +244,15 @@ const NodeTable: React.FC<NodeTableProps> = ({ nodes, liveData, onlineSet, liveL
+             <TableHead className="w-[24px]"></TableHead>
+             <TableHead
+               className="w-[200px] min-w-[150px] cursor-pointer hover:bg-accent-2 select-none"
+-              onClick={handleSort("name")}
++              onClick={allows("name") ? handleSort("name") : undefined}
+               title={t("nodeCard.sortTooltip")}
+             >
+               <Flex align="center" gap="1">
+                 {t("nodeCard.name")}
+-                {getSortIcon("name")}
++                {allows("name") && getSortIcon("name")}
+               </Flex>
+             </TableHead>
+-            <TableHead
++            {allows("os") && <TableHead
+               className="cursor-pointer hover:bg-accent-2 select-none"
+               onClick={handleSort("os")}
+               title={t("nodeCard.sortTooltip")}
+@@ -253,8 +261,8 @@ const NodeTable: React.FC<NodeTableProps> = ({ nodes, liveData, onlineSet, liveL
+                 {t("nodeCard.os")}
+                 {getSortIcon("os")}
+               </Flex>
+-            </TableHead>
+-            <TableHead
++            </TableHead>}
++            {allows("online") && <TableHead
+               className="max-w-[128px] cursor-pointer hover:bg-accent-2 select-none"
+               onClick={handleSort("status")}
+               title={t("nodeCard.sortTooltip")}
+@@ -263,8 +271,8 @@ const NodeTable: React.FC<NodeTableProps> = ({ nodes, liveData, onlineSet, liveL
+                 {t("common.status")}
+                 {getSortIcon("status")}
+               </Flex>
+-            </TableHead>
+-            <TableHead
++            </TableHead>}
++            {allows("cpu") && <TableHead
+               className="cursor-pointer hover:bg-accent-2 select-none"
+               onClick={handleSort("cpu")}
+               title={t("nodeCard.sortTooltip")}
+@@ -273,8 +281,8 @@ const NodeTable: React.FC<NodeTableProps> = ({ nodes, liveData, onlineSet, liveL
+                 {t("admin.nodeDetail.cpu")}
+                 {getSortIcon("cpu")}
+               </Flex>
+-            </TableHead>
+-            <TableHead
++            </TableHead>}
++            {allows("memory") && <TableHead
+               className="cursor-pointer hover:bg-accent-2 select-none"
+               onClick={handleSort("ram")}
+               title={t("nodeCard.sortTooltip")}
+@@ -283,8 +291,8 @@ const NodeTable: React.FC<NodeTableProps> = ({ nodes, liveData, onlineSet, liveL
+                 {t("nodeCard.ram")}
+                 {getSortIcon("ram")}
+               </Flex>
+-            </TableHead>
+-            <TableHead
++            </TableHead>}
++            {allows("disk") && <TableHead
+               className="cursor-pointer hover:bg-accent-2 select-none"
+               onClick={handleSort("disk")}
+               title={t("nodeCard.sortTooltip")}
+@@ -293,18 +301,18 @@ const NodeTable: React.FC<NodeTableProps> = ({ nodes, liveData, onlineSet, liveL
+                 {t("nodeCard.disk")}
+                 {getSortIcon("disk")}
+               </Flex>
+-            </TableHead>
+-            <TableHead
++            </TableHead>}
++            {billingInfo && <TableHead
+               className="cursor-pointer hover:bg-accent-2 select-none"
+-              onClick={handleSort("price")}
++              onClick={allows("price") ? handleSort("price") : undefined}
+               title={t("nodeCard.sortTooltip")}
+             >
+               <Flex align="center" gap="1">
+-                {t("admin.nodeTable.price")}
+-                {getSortIcon("price")}
++                {allows("price") ? t("admin.nodeTable.price") : t("visitorVisibility.additionalDetails")}
++                {allows("price") && getSortIcon("price")}
+               </Flex>
+-            </TableHead>
+-            <TableHead
++            </TableHead>}
++            {allows("net_up") && <TableHead
+               className="cursor-pointer hover:bg-accent-2 select-none text-center min-w-[80px]"
+               onClick={handleSort("networkUp")}
+               title={t("nodeCard.sortTooltip")}
+@@ -313,8 +321,8 @@ const NodeTable: React.FC<NodeTableProps> = ({ nodes, liveData, onlineSet, liveL
+                 {t("nodeCard.networkUploadSpeed")}
+                 {getSortIcon("networkUp")}
+               </Flex>
+-            </TableHead>
+-            <TableHead
++            </TableHead>}
++            {allows("net_down") && <TableHead
+               className="cursor-pointer hover:bg-accent-2 select-none text-center min-w-[80px]"
+               onClick={handleSort("networkDown")}
+               title={t("nodeCard.sortTooltip")}
+@@ -323,8 +331,8 @@ const NodeTable: React.FC<NodeTableProps> = ({ nodes, liveData, onlineSet, liveL
+                 {t("nodeCard.networkDownloadSpeed")}
+                 {getSortIcon("networkDown")}
+               </Flex>
+-            </TableHead>
+-            <TableHead
++            </TableHead>}
++            {allows("net_total_up") && <TableHead
+               className="cursor-pointer hover:bg-accent-2 select-none text-center min-w-[80px]"
+               onClick={handleSort("totalUp")}
+               title={t("nodeCard.sortTooltip")}
+@@ -333,8 +341,8 @@ const NodeTable: React.FC<NodeTableProps> = ({ nodes, liveData, onlineSet, liveL
+                 {t("nodeCard.totalUpload")}
+                 {getSortIcon("totalUp")}
+               </Flex>
+-            </TableHead>
+-            <TableHead
++            </TableHead>}
++            {allows("net_total_down") && <TableHead
+               className="cursor-pointer hover:bg-accent-2 select-none text-center min-w-[80px]"
+               onClick={handleSort("totalDown")}
+               title={t("nodeCard.sortTooltip")}
+@@ -343,7 +351,7 @@ const NodeTable: React.FC<NodeTableProps> = ({ nodes, liveData, onlineSet, liveL
+                 {t("nodeCard.totalDownload")}
+                 {getSortIcon("totalDown")}
+               </Flex>
+-            </TableHead>
++            </TableHead>}
+           </TableRow>
+         </TableHeader>
+         <TableBody>
+@@ -397,7 +405,11 @@ const NodeTableRow = React.memo(({
+   onNavigateInstance,
+ }: NodeTableRowProps) => {
+   const [t] = useTranslation();
++  const allows = useVisitorVisibility();
++  const billingInfo = ["price", "currency", "billing_cycle", "expired_at", "tags"].some(allows);
++  const columns = 2 + Number(billingInfo) + ["os", "online", "cpu", "memory", "disk", "net_up", "net_down", "net_total_up", "net_total_down"].filter(allows).length;
+   const nodeData = live || EMPTY_LIVE_RECORD;
++  const hasSample = (value?: number) => typeof value === "number" && Number.isFinite(value);
+   const osImage = useMemo(() => getOSImage(node.os), [node.os]);
+   const memoryUsagePercent = node.mem_total
+     ? (nodeData.ram.used / node.mem_total) * 100
+@@ -456,7 +468,7 @@ const NodeTableRow = React.memo(({
+         </TableCell>
+         <TableCell className="node-name-cell">
+           <Flex align="center" gap="1">
+-            <Flag flag={node.region} />
++            {allows("region") && <Flag flag={node.region} />}
+             <Link
+               to={`/instance/${node.uuid}`}
+               className="hover:underline"
+@@ -480,11 +492,11 @@ const NodeTableRow = React.memo(({
+             >
+               <Flex direction="column" gap="0">
+                 <TableNodeName uuid={node.uuid} name={node.name} />
+-                {liveLoading ? (
++                {allows("uptime") && (liveLoading ? (
+                   <label className="-mt-1 text-muted-foreground text-xs">
+                     {sk(null, 10)}
+                   </label>
+-                ) : isOnline ? (
++                ) : isOnline && hasSample(live?.uptime) ? (
+                   <label className="-mt-1 text-muted-foreground text-xs">
+                     {formatUptime(nodeData.uptime, t)}
+                   </label>
+@@ -492,13 +504,13 @@ const NodeTableRow = React.memo(({
+                   <label className="-mt-1 text-muted-foreground">
+                     -
+                   </label>
+-                )}
++                ))}
+               </Flex>
+             </Link>
+           </Flex>
+         </TableCell>
+ 
+-        <TableCell className="w-4">
++        {allows("os") && <TableCell className="w-4">
+           <img
+             src={osImage}
+             alt={node.os}
+@@ -506,9 +518,9 @@ const NodeTableRow = React.memo(({
+             decoding="async"
+             className="w-5 h-5 mr-2"
+           />
+-        </TableCell>
++        </TableCell>}
+ 
+-        <TableCell>
++        {allows("online") && <TableCell>
+           <Flex
+             direction="row"
+             justify="start"
+@@ -549,26 +561,26 @@ const NodeTableRow = React.memo(({
+               )}
+             </AnimatePresence>
+           </Flex>
+-        </TableCell>
++        </TableCell>}
+ 
+-        <TableCell>
++        {allows("cpu") && <TableCell>
+           <div className="w-[100px]">
+-            <UsageBar label="" value={nodeData.cpu.usage} compact loading={liveLoading} />
++            {(liveLoading || hasSample(live?.cpu.usage)) ? <UsageBar label="" value={nodeData.cpu.usage} compact loading={liveLoading} /> : "—"}
+           </div>
+-        </TableCell>
++        </TableCell>}
+ 
+-        <TableCell>
++        {allows("memory") && <TableCell>
+           <div className="w-[100px]">
+-            <UsageBar label="" value={memoryUsagePercent} compact loading={liveLoading} />
++            {(allows("hardware") && node.mem_total > 0) && (liveLoading || hasSample(live?.ram.used)) ? <UsageBar label="" value={memoryUsagePercent} compact loading={liveLoading} /> : hasSample(live?.ram.used) ? formatBytes(live?.ram.used!) : "—"}
+           </div>
+-        </TableCell>
++        </TableCell>}
+ 
+-        <TableCell>
++        {allows("disk") && <TableCell>
+           <div className="w-[100px]">
+-            <UsageBar label="" value={diskUsagePercent} compact loading={liveLoading} />
++            {(allows("hardware") && node.disk_total > 0) && (liveLoading || hasSample(live?.disk.used)) ? <UsageBar label="" value={diskUsagePercent} compact loading={liveLoading} /> : hasSample(live?.disk.used) ? formatBytes(live?.disk.used!) : "—"}
+           </div>
+-        </TableCell>
+-        <TableCell>
++        </TableCell>}
++        {billingInfo && <TableCell>
+           <PriceTags
+             price={node.price}
+             billing_cycle={node.billing_cycle}
+@@ -577,19 +589,19 @@ const NodeTableRow = React.memo(({
+             gap="1"
+             tags={node.tags || ""}
+           />
+-        </TableCell>
+-        <TableCell className="text-center min-w-[80px]">
+-          <label>{sk(<>↑{formatBytes(nodeData.network.up)}/s</>)}</label>
+-        </TableCell>
+-        <TableCell className="text-center min-w-[80px]">
+-          <label>{sk(<>↓{formatBytes(nodeData.network.down)}/s</>)}</label>
+-        </TableCell>
+-        <TableCell className="text-center min-w-[80px]">
+-          <label>{sk(<>↑{formatBytes(nodeData.network.totalUp)}</>)}</label>
+-        </TableCell>
+-        <TableCell className="text-center min-w-[80px]">
+-          <label>{sk(<>↓{formatBytes(nodeData.network.totalDown)}</>)}</label>
+-        </TableCell>
++        </TableCell>}
++        {allows("net_up") && <TableCell className="text-center min-w-[80px]">
++          <label>{sk(<>↑{hasSample(live?.network.up) ? formatBytes(nodeData.network.up) : "—"}/s</>)}</label>
++        </TableCell>}
++        {allows("net_down") && <TableCell className="text-center min-w-[80px]">
++          <label>{sk(<>↓{hasSample(live?.network.down) ? formatBytes(nodeData.network.down) : "—"}/s</>)}</label>
++        </TableCell>}
++        {allows("net_total_up") && <TableCell className="text-center min-w-[80px]">
++          <label>{sk(<>↑{hasSample(live?.network.totalUp) ? formatBytes(nodeData.network.totalUp) : "—"}</>)}</label>
++        </TableCell>}
++        {allows("net_total_down") && <TableCell className="text-center min-w-[80px]">
++          <label>{sk(<>↓{hasSample(live?.network.totalDown) ? formatBytes(nodeData.network.totalDown) : "—"}</>)}</label>
++        </TableCell>}
+       </motion.tr>
+ 
+       {/* 展开的详细信息行：同一个元素在展开/收起间弹簧切换，中途反向会保留速度 */}
+@@ -598,6 +610,7 @@ const NodeTableRow = React.memo(({
+         node={node}
+         nodeData={nodeData}
+         layoutDependency={layoutDependency}
++        columns={columns}
+       />
+     </>
+   );
+@@ -654,11 +667,13 @@ const ExpandedRow = React.memo(({
+   node,
+   nodeData,
+   layoutDependency,
++  columns,
+ }: {
+   open: boolean;
+   node: NodeBasicInfo;
+   nodeData: Record;
+   layoutDependency: unknown;
++  columns: number;
+ }) => {
+   const [mounted, setMounted] = useState(open);
+   const openRef = useRef(open);
+@@ -673,7 +688,7 @@ const ExpandedRow = React.memo(({
+       className="expanded-row"
+       aria-hidden={!open}
+     >
+-      <TableCell colSpan={12} className="bg-accent-1 p-0">
++      <TableCell colSpan={columns} className="bg-accent-1 p-0">
+         <motion.div
+           initial="closed"
+           animate={open ? "open" : "closed"}
+@@ -707,6 +722,7 @@ const ExpandedNodeDetails: React.FC<ExpandedNodeDetailsProps> = React.memo(({
+   node,
+   nodeData,
+ }) => {
++  const allows = useVisitorVisibility();
+   return (
+     // 展开详情：内边距 block（原来 p-2 套 p-4 叠成 24），详情网格与延迟图之间 block
+     <div className="p-km-block space-y-km-block">
+@@ -716,7 +732,7 @@ const ExpandedNodeDetails: React.FC<ExpandedNodeDetailsProps> = React.memo(({
+         node={node}
+         liveRecord={nodeData}
+       />
+-      <div>
++      {allows("latency") && <div>
+         <Suspense
+           fallback={
+             <Card
+@@ -730,7 +746,7 @@ const ExpandedNodeDetails: React.FC<ExpandedNodeDetailsProps> = React.memo(({
+         >
+           <MiniPingChart hours={24} uuid={node.uuid} />
+         </Suspense>
+-      </div>
++      </div>}
+     </div>
+   );
+ });
+diff --git a/src/components/PingMetricStatContent.tsx b/src/components/PingMetricStatContent.tsx
+index 5ef9ff0..6fe0c4f 100644
+--- a/src/components/PingMetricStatContent.tsx
++++ b/src/components/PingMetricStatContent.tsx
+@@ -10,14 +10,15 @@ type PingMetricStatContentProps = {
+ };
+ 
+ const PingMetricStatContent = ({ stat, t }: PingMetricStatContentProps) => {
+-  const rows: Array<[string, string]> = [
+-    [
++  const rows: Array<[string, string]> = [];
++  if (typeof stat.loss === "number") {
++    rows.push([
+       t("chart.lossRate"),
+-      `${Number(stat.loss ?? 0).toFixed(1)}%${
++      `${stat.loss.toFixed(1)}%${
+         stat.loss_approximate ? ` ${t("chart.approximate")}` : ""
+       }`,
+-    ],
+-  ];
++    ]);
++  }
+ 
+   if (typeof stat.min === "number") rows.push([t("chart.min"), formatMilliseconds(stat.min)]);
+   if (typeof stat.max === "number") rows.push([t("chart.max"), formatMilliseconds(stat.max)]);
+@@ -28,11 +29,11 @@ const PingMetricStatContent = ({ stat, t }: PingMetricStatContentProps) => {
+   if (typeof stat.stddev === "number") {
+     rows.push([t("chart.sampling.stddev"), formatMilliseconds(stat.stddev)]);
+   }
+-  if (typeof stat.p99_p50_ratio === "number" && (stat.valid ?? 0) > 0) {
++  if (typeof stat.p99_p50_ratio === "number" && (stat.valid === undefined || stat.valid > 0)) {
+     rows.push([t("chart.volatility"), stat.p99_p50_ratio.toFixed(2)]);
+   }
+-  rows.push([t("chart.total"), String(stat.total)]);
+-  rows.push([t("chart.valid"), String(stat.valid)]);
++  if (typeof stat.total === "number") rows.push([t("chart.total"), String(stat.total)]);
++  if (typeof stat.valid === "number") rows.push([t("chart.valid"), String(stat.valid)]);
+   if (stat.interval) rows.push([t("chart.interval"), `${stat.interval}s`]);
+   if (stat.type) rows.push([t("common.type"), stat.type.toUpperCase()]);
+ 
+diff --git a/src/components/PriceTags.tsx b/src/components/PriceTags.tsx
+index 8a7212f..1a35961 100644
+--- a/src/components/PriceTags.tsx
++++ b/src/components/PriceTags.tsx
+@@ -1,12 +1,30 @@
+ import React from "react";
+ import { Badge, Flex } from "@radix-ui/themes";
+ import { useTranslation } from "react-i18next";
++import type { TFunction } from "i18next";
++import { useVisitorVisibility } from "@/contexts/PublicInfoContext";
++
++const billingCycles = [
++  [27, 32, "common.monthly"],
++  [87, 95, "common.quarterly"],
++  [175, 185, "common.semi_annual"],
++  [360, 370, "common.annual"],
++  [720, 750, "common.biennial"],
++  [1080, 1150, "common.triennial"],
++  [1800, 1850, "common.quinquennial"],
++] as const;
++
++function formatBillingCycle(days: number, t: TFunction) {
++  if (days === -1) return t("common.once");
++  const cycle = billingCycles.find(([min, max]) => days >= min && days <= max);
++  return cycle ? t(cycle[2]) : `${days} ${t("nodeCard.time_day")}`;
++}
+ 
+ const PriceTags = React.memo(({
+-  price = 0,
+-  billing_cycle = 30,
+-  currency = "￥",
+-  expired_at = Date.now() + 30 * 24 * 60 * 60 * 1000,
++  price,
++  billing_cycle,
++  currency,
++  expired_at,
+   tags = "",
+   ip4 = "",
+   ip6 = "",
+@@ -22,17 +40,24 @@ const PriceTags = React.memo(({
+ } & React.ComponentProps<typeof Flex>) => {
+   const [t] = useTranslation();
+ 
+-  if (price == 0) {
+-    return (
+-      <Flex gap="1" {...props} wrap="wrap" className="km-price-tags">
+-        <CustomTags tags={tags} />
+-      </Flex>
+-    );
+-  }
++  const allows = useVisitorVisibility();
++  const showPrice = allows("price") && typeof price === "number" && Number.isFinite(price) && (price > 0 || price === -1);
++  const showCycle = allows("billing_cycle") && typeof billing_cycle === "number" && Number.isFinite(billing_cycle) && (billing_cycle > 0 || billing_cycle === -1);
++  const visibleCurrency = allows("currency") ? currency?.trim() : "";
++  const cycleText = showCycle ? formatBillingCycle(billing_cycle, t) : "";
++  const paid = showPrice && price > 0;
++  const priceText = paid ? `${visibleCurrency || ""}${price}` : showPrice ? t("common.free") : "";
++  const billingText = paid && cycleText
++    ? `${priceText} / ${cycleText}`
++    : [priceText, !paid && visibleCurrency, cycleText && `${t("visitorVisibility.fields.billing_cycle")} ${cycleText}`].filter(Boolean).join(" · ");
++  const expiry = expired_at ? new Date(expired_at) : null;
++  const hasExpiry = allows("expired_at") && expiry && Number.isFinite(expiry.getTime());
++  const showRemaining = allows("remaining_days");
++  const diffDays = hasExpiry ? Math.ceil((expiry.getTime() - Date.now()) / (1000 * 60 * 60 * 24)) : null;
+ 
+   return (
+     <Flex gap="1" {...props} wrap="wrap" className="km-price-tags">
+-      {ip4 && (
++      {allows("ip") && ip4 && (
+         <Badge size="1" variant="soft" className="text-sm" color="green">
+           <label className="flex justify-center items-center gap-1 text-xs">
+             <div className="border-2 rounded-4xl border-green-500"></div>
+@@ -41,7 +66,7 @@ const PriceTags = React.memo(({
+         </Badge>
+       )}
+ 
+-      {ip6 && (
++      {allows("ip") && ip6 && (
+         <Badge size="1" variant="soft" className="text-sm" color="green">
+           <label className="flex justify-center items-center gap-1 text-xs">
+             <div className="border-2 rounded-4xl border-green-500"></div>
+@@ -50,72 +75,20 @@ const PriceTags = React.memo(({
+         </Badge>
+       )}
+ 
+-      <Badge color="iris" size="1" variant="soft" className="text-sm">
+-        <label className="text-xs">
+-          {price == -1 ? t("common.free") : `${currency}${price}`}/
+-          {(() => {
+-            if (billing_cycle >= 27 && billing_cycle <= 32) {
+-              return t("common.monthly");
+-            } else if (billing_cycle >= 87 && billing_cycle <= 95) {
+-              return t("common.quarterly");
+-            } else if (billing_cycle >= 175 && billing_cycle <= 185) {
+-              return t("common.semi_annual");
+-            } else if (billing_cycle >= 360 && billing_cycle <= 370) {
+-              return t("common.annual");
+-            } else if (billing_cycle >= 720 && billing_cycle <= 750) {
+-              return t("common.biennial");
+-            } else if (billing_cycle >= 1080 && billing_cycle <= 1150) {
+-              return t("common.triennial");
+-            } else if (billing_cycle >= 1800 && billing_cycle <= 1850) {
+-              return t("common.quinquennial");
+-            } else if (billing_cycle == -1) {
+-              return t("common.once");
+-            } else {
+-              return `${billing_cycle} ${t("nodeCard.time_day")}`;
+-            }
+-          })()}
+-        </label>
+-      </Badge>
+-      <Badge
+-        color={(() => {
+-          const expiredDate = new Date(expired_at);
+-          const now = new Date();
+-          const diffTime = expiredDate.getTime() - now.getTime();
+-          const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+-
+-          if (diffDays <= 0 || diffDays <= 7) {
+-            return "red";
+-          } else if (diffDays <= 15) {
+-            return "orange";
+-          } else {
+-            return "green";
+-          }
+-        })()}
++      {billingText && <Badge color="iris" size="1" variant="soft" className="text-sm">
++        <label className="text-xs">{billingText}</label>
++      </Badge>}
++      {diffDays !== null && <Badge
++        color={showRemaining ? diffDays <= 7 ? "red" : diffDays <= 15 ? "orange" : "green" : "gray"}
+         size="1"
+         variant="soft"
+         className="text-sm"
+       >
+         <label className="text-xs">
+-          {(() => {
+-            const expiredDate = new Date(expired_at);
+-            const now = new Date();
+-            const diffTime = expiredDate.getTime() - now.getTime();
+-            const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+-
+-            if (diffDays <= 0) {
+-              return t("common.expired");
+-            } else if (diffDays > 36500) {
+-              // 100 years approximately
+-              return t("common.long_term");
+-            } else {
+-              return t("common.expired_in", {
+-                days: diffDays,
+-              });
+-            }
+-          })()}
++          {showRemaining ? diffDays <= 0 ? t("common.expired") : diffDays > 36500 ? t("common.long_term") : t("common.expired_in", { days: diffDays }) : expiry?.toLocaleDateString()}
+         </label>
+-      </Badge>
+-      <CustomTags tags={tags} />
++      </Badge>}
++      {allows("tags") && <CustomTags tags={tags} />}
+     </Flex>
+   );
+ });
+diff --git a/src/components/admin/AdminPanelBar.tsx b/src/components/admin/AdminPanelBar.tsx
+index 836987a..917fee8 100644
+--- a/src/components/admin/AdminPanelBar.tsx
++++ b/src/components/admin/AdminPanelBar.tsx
+@@ -217,8 +217,18 @@ const AdminPanelBar = ({ content, onboardingReady = false }: AdminPanelBarProps)
+     },
+   };
+ 
+-  function logout() {
+-    window.open("/api/logout", "_self");
++  async function logout() {
++    try {
++      await fetch("/api/logout", { credentials: "same-origin", cache: "no-store" });
++    } catch {
++      window.location.assign("/api/logout");
++      return;
++    }
++    try {
++      localStorage.setItem("komari-auth-changed", String(Date.now()));
++    } finally {
++      window.location.assign("/");
++    }
+   }
+   return (
+     <>
+diff --git a/src/config/menuConfig.json b/src/config/menuConfig.json
+index 172dab4..8811911 100644
+--- a/src/config/menuConfig.json
++++ b/src/config/menuConfig.json
+@@ -107,6 +107,11 @@
+           "path": "/admin/settings/site",
+           "icon": "Home"
+         },
++        {
++          "labelKey": "visitorVisibility.title",
++          "path": "/admin/settings/visitor-visibility",
++          "icon": "UserCircle"
++        },
+         {
+           "labelKey": "adminNavigation.general",
+           "path": "/admin/settings/general",
+diff --git a/src/contexts/LiveDataContext.tsx b/src/contexts/LiveDataContext.tsx
+index 2725647..bb3c4ec 100644
+--- a/src/contexts/LiveDataContext.tsx
++++ b/src/contexts/LiveDataContext.tsx
+@@ -63,33 +63,33 @@ const mergeLiveData = (
+   for (const [uuid, value] of Object.entries(result)) {
+     const record = value as any;
+     const nextRecord: LiveRecord = {
+-      cpu: { usage: typeof record.cpu === "number" ? record.cpu : 0 },
+-      ram: { used: record.ram ?? 0 },
+-      swap: { used: record.swap ?? 0 },
++      cpu: { usage: record.cpu },
++      ram: { used: record.ram },
++      swap: { used: record.swap },
+       load: {
+-        load1: record.load ?? 0,
+-        load5: record.load5 ?? 0,
+-        load15: record.load15 ?? 0,
++        load1: record.load,
++        load5: record.load5,
++        load15: record.load15,
+       },
+-      disk: { used: record.disk ?? 0 },
++      disk: { used: record.disk },
+       network: {
+-        up: record.net_out ?? 0,
+-        down: record.net_in ?? 0,
+-        totalUp: record.net_total_out ?? record.net_total_up ?? 0,
+-        totalDown: record.net_total_in ?? record.net_total_down ?? 0,
++        up: record.net_out,
++        down: record.net_in,
++        totalUp: record.net_total_out ?? record.net_total_up,
++        totalDown: record.net_total_in ?? record.net_total_down,
+       },
+       connections: {
+-        tcp: record.connections ?? 0,
+-        udp: record.connections_udp ?? 0,
++        tcp: record.connections,
++        udp: record.connections_udp,
+       },
+       gpu:
+         record.gpu !== undefined
+           ? { count: 0, average_usage: record.gpu, detailed_info: [] }
+           : undefined,
+-      uptime: record.uptime ?? 0,
+-      process: record.process ?? 0,
+-      message: "",
+-      updated_at: record.time ?? 0,
++      uptime: record.uptime,
++      process: record.process,
++      message: record.message,
++      updated_at: record.time,
+     };
+     const previousRecord = previousData?.data[uuid];
+     if (previousRecord && sameLiveRecord(previousRecord, nextRecord)) {
+diff --git a/src/contexts/NodeListContext.tsx b/src/contexts/NodeListContext.tsx
+index 20a06be..1b95903 100644
+--- a/src/contexts/NodeListContext.tsx
++++ b/src/contexts/NodeListContext.tsx
+@@ -1,5 +1,7 @@
+ import React from "react";
+ import { useRPC2Call } from "./RPC2Context";
++import { usePublicInfo } from "./PublicInfoContext";
++import i18n from "@/i18n/config";
+ 
+ export type NodeBasicInfo = {
+   /** 节点唯一标识符 */
+@@ -83,9 +85,12 @@ export const NodeListProvider: React.FC<{ children: React.ReactNode }> = ({
+   children,
+ }) => {
+   const [nodeList, setNodeList] = React.useState<NodeBasicInfo[] | null>(null);
++  const [loadedVersion, setLoadedVersion] = React.useState<string | undefined>();
+   const [isLoading, setIsLoading] = React.useState<boolean>(true);
+   const [error, setError] = React.useState<string | null>(null);
+   const { call } = useRPC2Call();
++  const { publicInfo } = usePublicInfo();
++  const version = publicInfo?.visitor_access === true ? publicInfo.visitor_visibility_version : undefined;
+   const refreshSeqRef = React.useRef(0);
+   const mountedRef = React.useRef(true);
+ 
+@@ -98,6 +103,11 @@ export const NodeListProvider: React.FC<{ children: React.ReactNode }> = ({
+ 
+   const refresh = React.useCallback(() => {
+     const refreshSeq = ++refreshSeqRef.current;
++    if (!version) {
++      setLoadedVersion(undefined);
++      setNodeList(null);
++      return;
++    }
+     // setIsLoading(true);
+     setError(null);
+     // 通过 RPC2 获取节点基本信息
+@@ -111,31 +121,31 @@ export const NodeListProvider: React.FC<{ children: React.ReactNode }> = ({
+         // 将 { [uuid]: Client } 转换为 NodeBasicInfo[]
+         const list: NodeBasicInfo[] = Object.values(result).map((n: any) => ({
+           uuid: n.uuid,
+-          name: n.name,
++          name: n.name ?? i18n.t("visitorVisibility.nodeFallback"),
+           cpu_name: n.cpu_name,
+           virtualization: n.virtualization,
+-          arch: n.arch,
++          arch: n.arch ?? "",
+           cpu_cores: n.cpu_cores,
+-          os: n.os,
++          os: n.os ?? "",
+           kernel_version: n.kernel_version,
+           gpu_name: n.gpu_name,
+-          region: n.region,
++          region: n.region ?? "",
+           mem_total: n.mem_total,
+           swap_total: n.swap_total,
+           disk_total: n.disk_total,
+           // 兼容旧字段，若无版本信息则给空串
+           version: n.version ?? "",
+           weight: n.weight ?? 0,
+-          price: n.price ?? 0,
++          price: n.price,
+           tags: n.tags ?? "",
+-          billing_cycle: n.billing_cycle ?? 0,
+-          currency: n.currency ?? "",
++          billing_cycle: n.billing_cycle,
++          currency: n.currency,
+           group: n.group ?? "",
+-          traffic_limit: n.traffic_limit ?? 0,
++          traffic_limit: n.traffic_limit,
+           traffic_limit_type: n.traffic_limit_type,
+-          expired_at: n.expired_at ?? "",
++          expired_at: n.expired_at,
+           created_at: n.created_at ?? "",
+-          updated_at: n.updated_at ?? "",
++          updated_at: n.updated_at,
+           ipv4: n.ipv4,
+           ipv6: n.ipv6,
+         }));
+@@ -165,16 +175,22 @@ export const NodeListProvider: React.FC<{ children: React.ReactNode }> = ({
+       .finally(() => {
+         if (!mountedRef.current || refreshSeq !== refreshSeqRef.current) return;
+         setIsLoading(false);
++        setLoadedVersion(version);
+       });
+-  }, [call]);
++  }, [call, version]);
+ 
+   React.useEffect(() => {
+     refresh();
+   }, [refresh]);
+ 
+   const contextValue = React.useMemo(
+-    () => ({ nodeList, isLoading, error, refresh }),
+-    [nodeList, isLoading, error, refresh],
++    () => ({
++      nodeList: version && loadedVersion === version ? nodeList : null,
++      isLoading: isLoading || (!!version && version !== loadedVersion),
++      error: version && loadedVersion === version ? error : null,
++      refresh,
++    }),
++    [nodeList, isLoading, error, refresh, version, loadedVersion],
+   );
+ 
+   return (
+diff --git a/src/contexts/PublicInfoContext.tsx b/src/contexts/PublicInfoContext.tsx
+index ece82ec..f26a09c 100644
+--- a/src/contexts/PublicInfoContext.tsx
++++ b/src/contexts/PublicInfoContext.tsx
+@@ -1,6 +1,7 @@
+ import React from "react";
+ import defaultTheme from "../../komari-theme.json";
+ import { ApiError, api } from "@/lib/http";
++import { getRPC2Client } from "./RPC2Context";
+ //import { useRPC2Call } from "./RPC2Context";
+ 
+ type ThemeField = {
+@@ -47,6 +48,9 @@ export interface PublicInfo {
+   private_site: boolean;
+   theme: string;
+   theme_settings: any;
++  visitor_visibility?: Record<string, boolean>;
++  visitor_visibility_version?: string;
++  visitor_access?: boolean;
+   [property: string]: any;
+ }
+ 
+@@ -75,31 +79,83 @@ export const PublicInfoProvider: React.FC<{ children: React.ReactNode }> = ({
+   // 挂载即发起首次请求，所以初始就是加载中（否则首帧会被当成「已加载但没有数据」）
+   const [isLoading, setIsLoading] = React.useState<boolean>(true);
+   const [error, setError] = React.useState<string | null>(null);
+-  //const { call } = useRPC2Call();
+-  // 公共信息使用public，避免在私有站点的情况下RPC返回401
++  const sequence = React.useRef(0);
++  const inFlight = React.useRef(false);
++  const currentVersion = React.useRef<string | undefined>(undefined);
+   const refresh = React.useCallback(async () => {
++    if (inFlight.current) return;
++    inFlight.current = true;
++    const request = ++sequence.current;
+     setError(null);
+-    setIsLoading(true);
+     try {
+       const resp = await api
+-        .get<Response | null>("/api/public", { expectSuccess: false })
++        .get<Response | null>("/api/public", { expectSuccess: false, cache: "no-store" })
+         .catch((error) => {
+           throw error instanceof ApiError ? new Error("Failed to fetch public info") : error;
+         });
+-      if (resp && resp.data) {
+-        setPublicInfo(withThemeDefaults(resp.data));
++      if (request !== sequence.current) return;
++      if (resp?.data) {
++        const version = resp.data.visitor_visibility_version;
++        if (currentVersion.current && currentVersion.current !== version) {
++          getRPC2Client().disconnect();
++        }
++        currentVersion.current = version;
++        const client = getRPC2Client();
++        if (client.state === "disconnected") void client.connect().catch(() => undefined);
++        const next = withThemeDefaults(resp.data);
++        setPublicInfo((previous) => JSON.stringify(previous) === JSON.stringify(next) ? previous : next);
+       } else {
+         setPublicInfo(null);
+       }
+     } catch (err) {
++      if (request !== sequence.current) return;
++      setPublicInfo(null);
+       setError(err instanceof Error ? err.message : String(err));
+     } finally {
+-      setIsLoading(false);
++      if (request === sequence.current) {
++        inFlight.current = false;
++        setIsLoading(false);
++      }
+     }
+   }, []);
+ 
+   React.useEffect(() => {
+     void refresh();
++    const suspend = () => {
++      ++sequence.current;
++      inFlight.current = false;
++      currentVersion.current = undefined;
++      setPublicInfo(null);
++      setIsLoading(true);
++      getRPC2Client().disconnect();
++    };
++    const revalidate = () => {
++      if (document.visibilityState !== "visible") return;
++      suspend();
++      void refresh();
++    };
++    const onPageShow = (event: PageTransitionEvent) => {
++      if (event.persisted) revalidate();
++    };
++    const onAuthChange = (event: StorageEvent) => {
++      if (event.key === "komari-auth-changed") revalidate();
++    };
++    const interval = window.setInterval(() => {
++      if (!document.hidden) void refresh();
++    }, 2000);
++    document.addEventListener("visibilitychange", revalidate);
++    window.addEventListener("pagehide", suspend);
++    window.addEventListener("pageshow", onPageShow);
++    window.addEventListener("storage", onAuthChange);
++    return () => {
++      ++sequence.current;
++      inFlight.current = false;
++      window.clearInterval(interval);
++      document.removeEventListener("visibilitychange", revalidate);
++      window.removeEventListener("pagehide", suspend);
++      window.removeEventListener("pageshow", onPageShow);
++      window.removeEventListener("storage", onAuthChange);
++    };
+   }, [refresh]);
+ 
+   const contextValue = React.useMemo(
+@@ -121,3 +177,11 @@ export const usePublicInfo = () => {
+   }
+   return context;
+ };
++
++export function useVisitorVisibility() {
++  const { publicInfo } = usePublicInfo();
++  return React.useCallback(
++    (field: string) => publicInfo?.visitor_access === true && publicInfo.visitor_visibility?.[field] === true,
++    [publicInfo],
++  );
++}
+diff --git a/src/i18n/locales/en.json b/src/i18n/locales/en.json
+index 4b1dad6..af55ef5 100644
+--- a/src/i18n/locales/en.json
++++ b/src/i18n/locales/en.json
+@@ -1,4 +1,61 @@
+ {
++  "visitorVisibility": {
++    "additionalDetails": "Other details",
++    "nodeFallback": "Node",
++    "signIn": "Sign in to view monitoring",
++    "title": "Visitor visibility",
++    "description": "Choose which monitoring fields public visitors and people using temporary shares can see. Changes take effect when saved.",
++    "categories": {
++      "profile": "Node details",
++      "status": "Runtime status",
++      "network": "Network",
++      "billing": "Billing"
++    },
++    "categoryToggle": "Show {{category}} to visitors",
++    "billingAdminOnly": "Show billing to administrators only",
++    "save": "Save visitor visibility",
++    "saved": "Visitor visibility saved",
++    "ipHint": "Enable masked IP addresses in Site settings to share this field.",
++    "requires": "This field also requires {{fields}}.",
++    "fields": {
++      "name": "Node name",
++      "region": "Region",
++      "group": "Group",
++      "tags": "Tags",
++      "public_remark": "Public note",
++      "os": "OS and kernel",
++      "arch": "Architecture",
++      "hardware": "Hardware and capacity",
++      "ip": "Masked IP addresses",
++      "online": "Online status",
++      "uptime": "Uptime",
++      "cpu": "CPU usage",
++      "load": "System load",
++      "memory": "Memory usage",
++      "swap": "Swap usage",
++      "disk": "Disk usage",
++      "process": "Process count",
++      "connections": "Connections",
++      "gpu": "GPU usage",
++      "temperature": "Temperature",
++      "net_up": "Upload rate",
++      "net_down": "Download rate",
++      "net_total_up": "Total upload",
++      "net_total_down": "Total download",
++      "traffic_limit": "Traffic limit",
++      "traffic_ratio": "Traffic ratio",
++      "latency": "Latency",
++      "loss": "Packet loss",
++      "price": "Price",
++      "currency": "Currency",
++      "billing_cycle": "Billing cycle",
++      "expired_at": "Expiration and auto renewal",
++      "remaining_days": "Remaining days",
++      "remaining_value": "Remaining value",
++      "total_value": "Total value",
++      "billing_node_count": "Billed node count"
++    }
++  },
+   "adminNavigation": {
+     "operations": "Monitoring & operations",
+     "system": "System settings",
+diff --git a/src/i18n/locales/zh_CN.json b/src/i18n/locales/zh_CN.json
+index eae045d..462150b 100644
+--- a/src/i18n/locales/zh_CN.json
++++ b/src/i18n/locales/zh_CN.json
+@@ -166,6 +166,63 @@
+       "traffic_description": "Komari将会在服务器到达指定的流量使用百分比时发送通知，并以5%为梯度持续提醒。如果服务器没有设置流量阈值，不发送通知。设置为0禁用流量提醒。"
+     }
+   },
++  "visitorVisibility": {
++    "additionalDetails": "其他资料",
++    "nodeFallback": "节点",
++    "signIn": "登录查看监控",
++    "title": "访客可见性",
++    "description": "选择匿名访客和通过临时分享访问的人可以看到的监控字段。每类可一键开启或关闭，修改后需保存。",
++    "categories": {
++      "profile": "节点资料",
++      "status": "运行状态",
++      "network": "网络",
++      "billing": "账单"
++    },
++    "categoryToggle": "公开{{category}}",
++    "billingAdminOnly": "账单仅管理员可见",
++    "save": "保存访客可见性",
++    "saved": "访客可见性已保存",
++    "ipHint": "还需在站点设置中开启向访客发送脱敏 IP。",
++    "requires": "公开此字段还需要公开 {{fields}}。",
++    "fields": {
++      "name": "节点名称",
++      "region": "地区",
++      "group": "分组",
++      "tags": "标签",
++      "public_remark": "公开备注",
++      "os": "系统与内核",
++      "arch": "系统架构",
++      "hardware": "硬件信息与容量",
++      "ip": "脱敏 IP",
++      "online": "在线状态",
++      "uptime": "运行时间",
++      "cpu": "CPU 使用率",
++      "load": "系统负载",
++      "memory": "内存用量",
++      "swap": "交换空间用量",
++      "disk": "磁盘用量",
++      "process": "进程数",
++      "connections": "连接数",
++      "gpu": "GPU 使用情况",
++      "temperature": "温度",
++      "net_up": "上传速率",
++      "net_down": "下载速率",
++      "net_total_up": "累计上传",
++      "net_total_down": "累计下载",
++      "traffic_limit": "流量限额",
++      "traffic_ratio": "流量使用比例",
++      "latency": "延迟",
++      "loss": "丢包率",
++      "price": "价格",
++      "currency": "币种",
++      "billing_cycle": "计费周期",
++      "expired_at": "到期日与自动续费",
++      "remaining_days": "剩余天数",
++      "remaining_value": "剩余价值",
++      "total_value": "总价值",
++      "billing_node_count": "计费节点数"
++    }
++  },
+   "adminNavigation": {
+     "events": "事件通知",
+     "extensions": "外观与插件",
+diff --git a/src/pages/Index.tsx b/src/pages/Index.tsx
+index bc9c2f6..3761080 100644
+--- a/src/pages/Index.tsx
++++ b/src/pages/Index.tsx
+@@ -15,6 +15,7 @@ const NodeDisplay = React.lazy(loadNodeDisplay);
+ void loadNodeDisplay();
+ import { formatBytes, formatSpeed } from "@/utils/unitHelper";
+ import { useLiveData, useLiveDataMeta } from "../contexts/LiveDataContext";
++import { useVisitorVisibility } from "@/contexts/PublicInfoContext";
+ import { useNodeList } from "@/contexts/NodeListContext";
+ import Loading from "@/components/loading";
+ import { Settings } from "lucide-react";
+@@ -50,6 +51,7 @@ const ERROR_LINGER_MS = 1500;
+ 
+ const Index = () => {
+   const [t] = useTranslation();
++  const allows = useVisitorVisibility();
+   const { live_data, showCallout } = useLiveData();
+   const { nodeList, isLoading, error, refresh } = useNodeList();
+   // 节点列表未到：卡片区用占位卡片的骨架；live 未到（且还没判定连接失败）：数值用小骨架
+@@ -80,9 +82,9 @@ const Index = () => {
+     let speedDown = 0;
+ 
+     for (const node of nodeList ?? []) {
+-      if (!onlineSet.has(node.uuid)) continue;
++      if (allows("online") && !onlineSet.has(node.uuid)) continue;
+ 
+-      regions.add(node.region);
++      if (node.region) regions.add(node.region);
+       const record = liveData.data[node.uuid];
+       if (!record) continue;
+ 
+@@ -94,10 +96,10 @@ const Index = () => {
+ 
+     return {
+       regionCount: regions.size,
+-      trafficText: `↑ ${formatBytes(totalUp)} / ↓ ${formatBytes(totalDown)}`,
+-      speedText: `↑ ${formatSpeed(speedUp)} / ↓ ${formatSpeed(speedDown)}`,
++      trafficText: [allows("net_total_up") ? "↑ " + formatBytes(totalUp) : "", allows("net_total_down") ? "↓ " + formatBytes(totalDown) : ""].filter(Boolean).join(" / "),
++      speedText: [allows("net_up") ? "↑ " + formatSpeed(speedUp) : "", allows("net_down") ? "↓ " + formatSpeed(speedDown) : ""].filter(Boolean).join(" / "),
+     };
+-  }, [liveData.data, nodeList, onlineSet]);
++  }, [liveData.data, nodeList, onlineSet, allows]);
+ 
+   const statusCards = useMemo(
+     () => [
+@@ -105,6 +107,7 @@ const Index = () => {
+         key: "currentTime" as const,
+         title: t("current_time"),
+         value: <CurrentTimeValue />,
++        available: true,
+         visible: statusCardsVisibility.currentTime,
+       },
+       {
+@@ -123,6 +126,7 @@ const Index = () => {
+             )}
+           </Skeletonize>
+         ),
++        available: allows("online"),
+         visible: statusCardsVisibility.currentOnline,
+       },
+       {
+@@ -137,6 +141,7 @@ const Index = () => {
+             )}
+           </Skeletonize>
+         ),
++        available: allows("region"),
+         visible: statusCardsVisibility.regionOverview,
+       },
+       {
+@@ -147,6 +152,7 @@ const Index = () => {
+             {statsLoading ? skeletonText(16) : summaryStats.trafficText}
+           </Skeletonize>
+         ),
++        available: allows("net_total_up") || allows("net_total_down"),
+         visible: statusCardsVisibility.trafficOverview,
+       },
+       {
+@@ -157,14 +163,15 @@ const Index = () => {
+             {statsLoading ? skeletonText(18) : summaryStats.speedText}
+           </Skeletonize>
+         ),
++        available: allows("net_up") || allows("net_down"),
+         visible: statusCardsVisibility.networkSpeed,
+       },
+     ],
+-    [nodeList?.length, onlineSet.size, statsLoading, statusCardsVisibility, summaryStats, t],
++    [nodeList?.length, onlineSet.size, statsLoading, statusCardsVisibility, summaryStats, t, allows],
+   );
+ 
+   const visibleStatusCards = useMemo(
+-    () => statusCards.filter((card) => card.visible),
++    () => statusCards.filter((card) => card.visible && card.available),
+     [statusCards],
+   );
+ 
+@@ -238,7 +245,7 @@ const Index = () => {
+                   {t("status_settings")}
+                 </Text>
+                 <Flex direction="column" gap="2">
+-                  {statusCards.map((card) => (
++                  {statusCards.filter((card) => card.available).map((card) => (
+                     <StatusSettingSwitch
+                       key={card.key}
+                       label={card.title}
+diff --git a/src/pages/_layout.tsx b/src/pages/_layout.tsx
+index 53949b3..200cdee 100644
+--- a/src/pages/_layout.tsx
++++ b/src/pages/_layout.tsx
+@@ -8,6 +8,8 @@ import { motion } from "motion/react";
+ import { SURFACE_MOTION } from "@/lib/motion";
+ import { useViewTransitionActive } from "@/lib/viewTransitionState";
+ import { RevealBoundary } from "@/components/motion/reveal";
++import Loading from "@/components/loading";
++import { useTranslation } from "react-i18next";
+ 
+ const InnerLayout = () => {
+   const { publicInfo } = usePublicInfo();
+@@ -83,8 +85,18 @@ const InnerLayout = () => {
+ };
+ 
+ const IndexLayout = () => {
++  const { publicInfo, isLoading, error } = usePublicInfo();
++  const { t } = useTranslation();
++  if (isLoading) return <Loading />;
++  if (publicInfo?.visitor_access !== true || !publicInfo.visitor_visibility_version) {
++    return (
++      <main className="p-km-section text-center" role="status">
++        {error ? <p>{error}</p> : <a href="/admin/login">{t("visitorVisibility.signIn")}</a>}
++      </main>
++    );
++  }
+   return (
+-    <LiveDataProvider>
++    <LiveDataProvider key={publicInfo.visitor_visibility_version}>
+       <InnerLayout />
+     </LiveDataProvider>
+   );
+diff --git a/src/pages/admin/settings/visitor-visibility.tsx b/src/pages/admin/settings/visitor-visibility.tsx
+new file mode 100644
+index 0000000..95314ba
+--- /dev/null
++++ b/src/pages/admin/settings/visitor-visibility.tsx
+@@ -0,0 +1,129 @@
++import { Button, Checkbox, Flex, Grid, Heading, Text } from "@radix-ui/themes";
++import { useState } from "react";
++import { useTranslation } from "react-i18next";
++import { SettingCard, SettingCardsLoading } from "@/components/admin/SettingCard";
++import { useRouteQuery } from "@/lib/routeData";
++import { settingsErrorText, settingsQuery } from "@/routeQueries/settings";
++import { saveSettings } from "./shared/request";
++
++const categories = {
++  profile: ["name", "region", "group", "tags", "public_remark", "os", "arch", "hardware", "ip"],
++  status: ["online", "uptime", "cpu", "load", "memory", "swap", "disk", "process", "connections", "gpu", "temperature"],
++  network: ["net_up", "net_down", "net_total_up", "net_total_down", "traffic_limit", "traffic_ratio", "latency", "loss"],
++  billing: ["price", "currency", "billing_cycle", "expired_at", "remaining_days", "remaining_value", "total_value", "billing_node_count"],
++} as const;
++
++type Field = (typeof categories)[keyof typeof categories][number];
++type Visibility = Partial<Record<Field, boolean>>;
++const fields = Object.values(categories).flat();
++
++const dependencies: Partial<Record<Field, Field[]>> = {
++  uptime: ["online"],
++  traffic_ratio: ["traffic_limit", "net_total_up", "net_total_down"],
++  remaining_days: ["expired_at"],
++  remaining_value: ["price", "currency", "billing_cycle", "expired_at", "remaining_days"],
++  total_value: ["price", "currency"],
++  billing_node_count: ["price"],
++};
++
++export default function VisitorVisibilitySettings() {
++  const { t } = useTranslation();
++  const settings = useRouteQuery(settingsQuery);
++  const [draft, setDraft] = useState<Visibility | null>(null);
++  const [saving, setSaving] = useState(false);
++  const [feedback, setFeedback] = useState<{ text: string; isError: boolean } | null>(null);
++  const configured: Visibility = settings.data?.visitor_visibility ?? {};
++  const values = draft ?? configured;
++  const checked = (field: Field) => values[field] !== false;
++  const dirty = fields.some((field) => checked(field) !== (configured[field] !== false));
++
++  const update = (changes: Visibility) => {
++    setDraft((previous) => ({ ...(previous ?? configured), ...changes }));
++    setFeedback(null);
++  };
++  const setCategory = (keys: readonly Field[], on: boolean) => {
++    update(Object.fromEntries(keys.map((field) => [field, on])));
++  };
++  const save = async () => {
++    setSaving(true);
++    setFeedback(null);
++    try {
++      await saveSettings({
++        visitor_visibility: Object.fromEntries(fields.map((field) => [field, checked(field)])),
++      }, t);
++      settings.setData(await settingsQuery.fetch());
++      setDraft(null);
++      setFeedback({ text: t("visitorVisibility.saved"), isError: false });
++    } catch (error) {
++      setFeedback({ text: error instanceof Error ? error.message : t("settings.settings_save_failed"), isError: true });
++    } finally {
++      setSaving(false);
++    }
++  };
++  const error = settingsErrorText(settings.error);
++  if (error) return <Text color="red" role="alert">{error}</Text>;
++  const disabled = settings.loading || !settings.data || saving;
++
++  return (
++    <SettingCardsLoading loading={settings.loading}>
++      <Heading as="h1" size="5" weight="bold" className="km-section-title">{t("visitorVisibility.title")}</Heading>
++      <Text size="2" color="gray">{t("visitorVisibility.description")}</Text>
++      {Object.entries(categories).map(([category, keys]) => {
++        const count = keys.filter(checked).length;
++        const categoryName = t(`visitorVisibility.categories.${category}`);
++        const state = count === keys.length ? true : count === 0 ? false : "indeterminate";
++        return (
++          <SettingCard key={category} title={categoryName}>
++            <SettingCard.Action>
++              <Flex gap="3" align="center" wrap="wrap" justify="end">
++                {category === "billing" && (
++                  <Button variant="soft" color="gray" type="button" disabled={disabled || count === 0}
++                    onClick={() => setCategory(keys, false)}>
++                    {t("visitorVisibility.billingAdminOnly")}
++                  </Button>
++                )}
++                <Checkbox
++                  aria-label={t("visitorVisibility.categoryToggle", { category: categoryName })}
++                  checked={state}
++                  disabled={disabled}
++                  onCheckedChange={(next) => setCategory(keys, next === true)}
++                />
++              </Flex>
++            </SettingCard.Action>
++            <Grid columns={{ initial: "1", sm: "2" }} gap="3" className="w-full mt-3">
++              {keys.map((field) => {
++                const blocked = dependencies[field]?.filter((dependency) => !checked(dependency)) ?? [];
++                const hint = field === "ip" && settings.data?.send_ip_addr_to_guest !== true
++                  ? t("visitorVisibility.ipHint")
++                  : blocked.length > 0
++                    ? t("visitorVisibility.requires", { fields: blocked.map((key) => t(`visitorVisibility.fields.${key}`)).join(", ") })
++                    : "";
++                return (
++                  <Flex key={field} direction="column" gap="1">
++                    <Text as="label" size="2">
++                      <Flex as="span" align="center" gap="2">
++                        <Checkbox checked={checked(field)} disabled={disabled}
++                          aria-describedby={hint ? `visitor-visibility-${field}-hint` : undefined}
++                          onCheckedChange={(next) => update({ [field]: next === true })} />
++                        {t(`visitorVisibility.fields.${field}`)}
++                      </Flex>
++                    </Text>
++                    {hint && <Text size="1" color="gray" id={`visitor-visibility-${field}-hint`}>{hint}</Text>}
++                  </Flex>
++                );
++              })}
++            </Grid>
++          </SettingCard>
++        );
++      })}
++      <Flex align="center" gap="3" wrap="wrap">
++        <Button type="button" disabled={disabled || !dirty} loading={saving} onClick={() => void save()}>
++          {t("visitorVisibility.save")}
++        </Button>
++        <Text size="2" color={feedback?.isError ? "red" : "gray"} aria-live="polite" role="status">
++          {feedback?.text}
++        </Text>
++      </Flex>
++    </SettingCardsLoading>
++  );
++}
+diff --git a/src/pages/instance/LoadChart.tsx b/src/pages/instance/LoadChart.tsx
+index c2aedd7..5d11a56 100644
+--- a/src/pages/instance/LoadChart.tsx
++++ b/src/pages/instance/LoadChart.tsx
+@@ -72,7 +72,7 @@ const LoadChart = ({ data = EMPTY_RECORDS, realtimeLoading = false, onRealtimeAc
+     toggleAllSeries,
+   } = useChartPreferences();
+   const {
+-    charts,
++    charts: configuredCharts,
+     savingGlobalTemplate,
+     saveGlobalTemplate,
+     resetDashboard,
+@@ -83,6 +83,13 @@ const LoadChart = ({ data = EMPTY_RECORDS, realtimeLoading = false, onRealtimeAc
+     setChartSize,
+     handleChartDragEnd,
+   } = useDashboard(definitionMap);
++  const charts = useMemo(() => {
++    const allowed = new Set(metricOptions.map((option) => option.key));
++    return configuredCharts.flatMap((chart) => {
++      const metrics = chart.metrics.filter((key) => allowed.has(key));
++      return metrics.length > 0 ? [{ ...chart, metrics }] : [];
++    });
++  }, [configuredCharts, metricOptions]);
+   // 改尺寸 / 增删 / 重置：相关卡片从旧位置、旧尺寸平滑过渡到新格子（拖放重排不经过这里）
+   const { capture: captureFlip, cancel: cancelFlip, register: registerFlip } = useChartFlip(charts);
+   const { metricSeries, metricKeys, metricsLoading, error, pingStatsMap } = useMetricQueries({
+@@ -157,6 +164,7 @@ const LoadChart = ({ data = EMPTY_RECORDS, realtimeLoading = false, onRealtimeAc
+     ],
+   );
+ 
++  if (metricOptions.length === 0) return null;
+   return (
+     // 图表区：时间范围 → 工具栏 → 图表网格之间 block；宽度铺满主列，左右边缘与页头信息卡对齐
+     <Flex direction="column" gap="4" className="km-load-chart w-full min-w-0">
+diff --git a/src/pages/instance/index.tsx b/src/pages/instance/index.tsx
+index 83ad53a..0a1d162 100644
+--- a/src/pages/instance/index.tsx
++++ b/src/pages/instance/index.tsx
+@@ -10,7 +10,7 @@ import { useNodeList, type NodeBasicInfo } from "@/contexts/NodeListContext";
+ import { liveDataToRecords } from "@/utils/RecordHelper";
+ import LoadChart from "./LoadChart";
+ import { DetailsGrid } from "@/components/DetailsGrid";
+-import { usePublicInfo } from "@/contexts/PublicInfoContext";
++import { usePublicInfo, useVisitorVisibility } from "@/contexts/PublicInfoContext";
+ import { useIsMobile } from "@/hooks/use-mobile";
+ import { AccountProvider } from "@/contexts/AccountContext";
+ import { AnimatePresence, motion } from "motion/react";
+@@ -41,6 +41,7 @@ const InstanceServerList = memo(function InstanceServerList({
+   orderSettled: boolean;
+   onSelect: (uuid: string) => void;
+ }) {
++  const allows = useVisitorVisibility();
+   const { t } = useTranslation();
+ 
+   return (
+@@ -92,7 +93,7 @@ const InstanceServerList = memo(function InstanceServerList({
+                     )}
+                     {groupedNodes.map((group, groupIndex) => (
+                       <div key={groupIndex}>
+-                        {(group.group || group.group === null) && (
++                        {allows("group") && (
+                           <div className="km-instance-server-group px-3 py-1 text-xs font-semibold text-accent-8 bg-accent-2 sticky top-0">
+                             {group.group ?? t("common.ungrouped")}
+                           </div>
+@@ -134,7 +135,7 @@ const InstanceServerList = memo(function InstanceServerList({
+                                 transition={MOTION_SPRING.snappy}
+                               />
+                               <span className="relative z-10 flex items-center gap-2 min-w-0">
+-                                <Flag flag={node.region} />
++                                {allows("region") && <Flag flag={node.region} />}
+                                 <span
+                                   className={`truncate ${
+                                     node.uuid === activeUuid ? "text-accent-10" : ""
+@@ -160,6 +161,9 @@ const InstanceServerList = memo(function InstanceServerList({
+ });
+ 
+ export default function InstancePage() {
++  const allows = useVisitorVisibility();
++  const canFetchRecent = ["cpu", "gpu", "memory", "swap", "load", "temperature", "disk", "net_up", "net_down",
++    "net_total_up", "net_total_down", "process", "connections"].some(allows);
+   const navigate = useNavigate();
+   const { onRefresh, online, hasLiveData } = useLiveDataMeta();
+   const { uuid } = useParams<{ uuid: string }>();
+@@ -271,8 +275,8 @@ export default function InstancePage() {
+   }, [nodeList, onlineSet, offlineServerPosition]);
+ 
+   useEffect(() => {
+-    if (!uuid) {
+-      setRecentState({ uuid: null, list: [] });
++    if (!uuid || !node || !canFetchRecent) {
++      setRecentState({ uuid: uuid ?? null, list: [] });
+       return;
+     }
+ 
+@@ -297,11 +301,11 @@ export default function InstancePage() {
+       });
+ 
+     return () => controller.abort();
+-  }, [uuid, length]);
++  }, [uuid, length, !!node, canFetchRecent]);
+   // 动态追加数据
+   useEffect(() => {
+     const unsubscribe = onRefresh((resp) => {
+-      if (!uuid || !chartRealtimeActive) return;
++      if (!uuid || !chartRealtimeActive || !allows("online")) return;
+       const data = resp.data.data[uuid];
+       if (!data) return;
+ 
+@@ -326,7 +330,7 @@ export default function InstancePage() {
+ 
+     // 清理订阅
+     return unsubscribe;
+-  }, [chartRealtimeActive, length, onRefresh, uuid]);
++  }, [allows, chartRealtimeActive, length, onRefresh, uuid]);
+   // #region 布局
+   return (
+     // 页面整体的淡入由 _layout 的路由过渡负责，这里不再叠一层（否则是两次淡入相乘）
+@@ -362,9 +366,9 @@ export default function InstancePage() {
+         >
+           {/* 旗帜自带 m-2：去掉它的左外边距，标题左边缘与下方信息卡、图表区对齐 */}
+           <h1 className="km-instance-title flex items-center flex-wrap [&_.km-flag]:ml-0">
+-            <Skeletonize as="span" loading={nodeLoading} className="inline-flex">
++            {allows("region") && <Skeletonize as="span" loading={nodeLoading} className="inline-flex">
+               <Flag flag={node?.region ?? ""} />
+-            </Skeletonize>
++            </Skeletonize>}
+             <Text
+               size="3"
+               weight="bold"
+@@ -408,13 +412,13 @@ export default function InstancePage() {
+             opacity: { ...SURFACE_MOTION.fade, delay: 0.06 },
+           }}
+         >
+-          <AccountProvider>
++          {node && <AccountProvider>
+             <LoadChart
+               data={chartRecords}
+               realtimeLoading={recentLoading}
+               onRealtimeActiveChange={handleChartRealtimeChange}
+             />
+-          </AccountProvider>
++          </AccountProvider>}
+         </motion.div>
+       </div>
+     </div>
+diff --git a/src/pages/instance/loadChart/catalog.ts b/src/pages/instance/loadChart/catalog.ts
+index 3c23586..6a96200 100644
+--- a/src/pages/instance/loadChart/catalog.ts
++++ b/src/pages/instance/loadChart/catalog.ts
+@@ -1,6 +1,20 @@
+ import { PING_LATENCY_METRIC } from "@/utils/metricSeries";
+ import type { MetricCatalogItem, MetricDefinition, MetricKind } from "./types";
+ 
++const visibleFields: Record<string, string[]> = {
++  "cpu.usage": ["cpu"], "gpu.usage": ["gpu"], "gpu.device.usage": ["gpu"],
++  "gpu.memory.used": ["gpu"], "gpu.memory.total": ["gpu", "hardware"], "gpu.temperature": ["temperature"],
++  "memory.used": ["memory"], "memory.total": ["hardware"], "swap.used": ["swap"], "swap.total": ["hardware"],
++  "load.average": ["load"], temperature: ["temperature"], "disk.used": ["disk"], "disk.total": ["hardware"],
++  "net.in.rate": ["net_down"], "net.out.rate": ["net_up"], "net.total.up": ["net_total_up"], "net.total.down": ["net_total_down"],
++  "traffic.up": ["net_total_up"], "traffic.down": ["net_total_down"], "process.count": ["process"],
++  "connections.tcp": ["connections"], "connections.udp": ["connections"], "ping.latency_ms": ["latency"], "ping.loss": ["loss"],
++};
++
++export function isVisibleMetric(name: string, allows: (field: string) => boolean, isAdmin: boolean) {
++  return visibleFields[name]?.every(allows) ?? isAdmin;
++}
++
+ export const fallbackCatalog: MetricCatalogItem[] = [
+   {
+     key: "cpu.usage",
+@@ -191,6 +205,7 @@ export const fallbackCatalog: MetricCatalogItem[] = [
+     kind: "milliseconds",
+     unit: "ms",
+   },
++  { key: "ping.loss", label: "Packet loss", kind: "percent", unit: "%" },
+ ];
+ 
+ export const fallbackCatalogMap = new Map(fallbackCatalog.map((item) => [item.key, item]));
+diff --git a/src/pages/instance/loadChart/series.ts b/src/pages/instance/loadChart/series.ts
+index 0d532f1..dc15863 100644
+--- a/src/pages/instance/loadChart/series.ts
++++ b/src/pages/instance/loadChart/series.ts
+@@ -63,7 +63,8 @@ export const buildRowsFromMetricSeries = (
+       for (const point of series.points ?? []) {
+         const timestamp = new Date(point.time).toISOString();
+         const row = rows.get(timestamp) ?? { time: timestamp };
+-        row[dataKey] = asMetricValue(point.value);
++        const value = asMetricValue(point.value);
++        row[dataKey] = series.metric_key === "ping.loss" && value !== null ? value * 100 : value;
+         rows.set(timestamp, row);
+       }
+     });
+diff --git a/src/pages/instance/loadChart/useMetricCatalog.ts b/src/pages/instance/loadChart/useMetricCatalog.ts
+index ad1f428..24ede25 100644
+--- a/src/pages/instance/loadChart/useMetricCatalog.ts
++++ b/src/pages/instance/loadChart/useMetricCatalog.ts
+@@ -1,15 +1,18 @@
+ import { useEffect, useMemo, useState } from "react";
+-import { usePublicInfo } from "@/contexts/PublicInfoContext";
++import { usePublicInfo, useVisitorVisibility } from "@/contexts/PublicInfoContext";
+ import { useRPC2Call } from "@/contexts/RPC2Context";
+ import type { PublicPingTask } from "@/types/metrics";
+ import { toPingTaskMap } from "@/utils/metricSeries";
+-import { fallbackCatalog, getMetricKind } from "./catalog";
++import { fallbackCatalog, getMetricKind, isVisibleMetric } from "./catalog";
+ import type { MetricCatalogItem, MetricDefinition } from "./types";
+ 
+ /** 指标定义（public:listMetricDefinitions）与公开延迟任务（public:getPublicPingTasks） */
+ export function useMetricCatalog() {
+   const { call } = useRPC2Call();
+   const { publicInfo } = usePublicInfo();
++  const allows = useVisitorVisibility();
++  const isAdmin = publicInfo?.visitor_visibility_version?.startsWith("true:") === true;
++  const showPing = allows("latency") || allows("loss");
+   const [definitions, setDefinitions] = useState<MetricDefinition[]>([]);
+   const [definitionsLoaded, setDefinitionsLoaded] = useState(false);
+   const maxMetricRetentionDays = useMemo(() => {
+@@ -46,6 +49,7 @@ export function useMetricCatalog() {
+ 
+   useEffect(() => {
+     let active = true;
++    if (!showPing) return;
+     call<unknown, PublicPingTask[]>("public:getPublicPingTasks")
+       .then((items) => {
+         if (active) setPingTasks(Array.isArray(items) ? items : []);
+@@ -56,7 +60,7 @@ export function useMetricCatalog() {
+     return () => {
+       active = false;
+     };
+-  }, [call]);
++  }, [call, showPing]);
+ 
+   const definitionMap = useMemo(
+     () => new Map(definitions.map((item) => [item.name, item])),
+@@ -77,8 +81,9 @@ export function useMetricCatalog() {
+         });
+       }
+     }
+-    return Array.from(merged.values()).sort((a, b) => a.label.localeCompare(b.label));
+-  }, [definitions]);
++    return Array.from(merged.values()).filter((item) => isVisibleMetric(item.key, allows, isAdmin))
++      .sort((a, b) => a.label.localeCompare(b.label));
++  }, [definitions, allows, isAdmin]);
+ 
+   return { maxMetricRetentionDays, definitionMap, pingTaskMap, metricOptions };
+ }
+diff --git a/src/routeQueries/settings.ts b/src/routeQueries/settings.ts
+index 0151fb8..c136344 100644
+--- a/src/routeQueries/settings.ts
++++ b/src/routeQueries/settings.ts
+@@ -24,7 +24,7 @@ export const invalidateSettingsQueries = () => {
+   invalidateRouteQueries("admin/settings");
+ };
+ 
+-for (const path of ["site", "custom", "general"]) {
++for (const path of ["site", "custom", "general", "visitor-visibility"]) {
+   registerRouteData(`/admin/settings/${path}`, () => prefetchRouteQuery(settingsQuery));
+ }
+ 
+diff --git a/src/routes.ts b/src/routes.ts
+index 14f586a..b9caf47 100644
+--- a/src/routes.ts
++++ b/src/routes.ts
+@@ -148,6 +148,10 @@ export const routes: RouteObject[] = [
+             path: "site",
+             ...page(() => import("./pages/admin/settings/site")),
+           },
++          {
++            path: "visitor-visibility",
++            ...page(() => import("./pages/admin/settings/visitor-visibility")),
++          },
+           {
+             path: "theme",
+             element: React.createElement(Navigate, {
+diff --git a/src/utils/RecordHelper.tsx b/src/utils/RecordHelper.tsx
+index 1badd2e..49e87b3 100644
+--- a/src/utils/RecordHelper.tsx
++++ b/src/utils/RecordHelper.tsx
+@@ -42,20 +42,17 @@ export function liveDataToRecords(
+   liveData: Record[]
+ ): RecordFormat[] {
+   if (!liveData) return [];
+-  return liveData.map((data) => ({
++  return liveData.filter((data) => data.updated_at).map((data) => ({
+     client: client,
+     time: data.updated_at || "",
+-    cpu: data.cpu.usage ?? 0,
+-    gpu: 0,
+-    gpu_usage: data.gpu?.average_usage ?? 0,
+-    gpu_memory: data.gpu ?
+-      data.gpu.detailed_info?.reduce((acc, gpu) =>
+-        acc + (gpu.memory_used / gpu.memory_total) * 100, 0) / data.gpu.count || 0
+-      : 0,
++    cpu: data.cpu?.usage ?? null,
++    gpu: null,
++    gpu_usage: data.gpu?.average_usage ?? null,
++    gpu_memory: null,
+     gpu_detailed: data.gpu?.detailed_info?.reduce((acc, gpu, index) => {
+       acc[index] = {
+         usage: gpu.utilization ?? null,
+-        memory: (gpu.memory_used / gpu.memory_total) * 100,
++        memory: typeof gpu.memory_used === "number" && gpu.memory_total > 0 ? (gpu.memory_used / gpu.memory_total) * 100 : null,
+         temperature: gpu.temperature ?? null,
+         device_index: index,
+         device_name: gpu.name,
+@@ -64,20 +61,20 @@ export function liveDataToRecords(
+       };
+       return acc;
+     }, {} as { [index: number]: GpuDetail }) || undefined,
+-    ram: data.ram.used ?? 0,
+-    ram_total: 0,
+-    swap: data.swap.used ?? 0,
+-    swap_total: 0,
+-    load: data.load.load1 ?? 0,
+-    temp: 0,
+-    disk: data.disk.used ?? 0,
+-    disk_total: 0,
+-    net_in: data.network?.down ?? 0,
+-    net_out: data.network?.up ?? 0,
+-    net_total_up: data.network?.totalUp ?? 0,
+-    net_total_down: data.network?.totalDown ?? 0,
+-    process: data.process ?? 0,
+-    connections: data.connections.tcp ?? 0,
+-    connections_udp: data.connections.udp ?? 0,
++    ram: data.ram?.used ?? null,
++    ram_total: null,
++    swap: data.swap?.used ?? null,
++    swap_total: null,
++    load: data.load?.load1 ?? null,
++    temp: null,
++    disk: data.disk?.used ?? null,
++    disk_total: null,
++    net_in: data.network?.down ?? null,
++    net_out: data.network?.up ?? null,
++    net_total_up: data.network?.totalUp ?? null,
++    net_total_down: data.network?.totalDown ?? null,
++    process: data.process ?? null,
++    connections: data.connections?.tcp ?? null,
++    connections_udp: data.connections?.udp ?? null,
+   }));
+ }
