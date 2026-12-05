@@ -1,16 +1,15 @@
 package jsonrpc
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
-	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/komari-monitor/komari/database/accounts"
-	"github.com/komari-monitor/komari/internal/config"
 	"github.com/komari-monitor/komari/pkg/rpc"
 	"github.com/komari-monitor/komari/web/api"
 )
@@ -35,7 +34,27 @@ func OnRpcRequest(c *gin.Context) {
 func CallFromGin(c *gin.Context, method string, params any) *rpc.JsonRpcResponse {
 	meta := buildContextMeta(c)
 	req := &rpc.JsonRpcRequest{Version: rpc.RPC_VERSION, Method: method, Params: params}
-	return dispatchWithSensitive(c.Request.Context(), c, meta, req)
+	resp, guard := dispatchForPublication(c, meta, req)
+	return checkPublication(c, resp, guard, nil)
+}
+
+func dispatchForPublication(c *gin.Context, meta *rpc.ContextMeta, req *rpc.JsonRpcRequest) (*rpc.JsonRpcResponse, monitoring) {
+	var guard monitoring
+	ctx := context.WithValue(c.Request.Context(), publicationKey{}, &guard)
+	return dispatchWithSensitive(ctx, c, meta, req), guard
+}
+
+func checkPublication(c *gin.Context, resp *rpc.JsonRpcResponse, guard monitoring, current *rpc.ContextMeta) *rpc.JsonRpcResponse {
+	if guard.Version == "" || resp.Error != nil {
+		return resp
+	}
+	if current == nil {
+		current = &rpc.ContextMeta{Principal: api.IdentifyPrincipal(c), TempShareValid: api.HasTempAccess(c)}
+	}
+	if guard.current(rpc.NewContextWithMeta(c.Request.Context(), current)) {
+		return resp
+	}
+	return rpc.ErrorResponse(resp.ID, rpc.Unavailable, "Monitoring visibility changed. Retry the request.", nil)
 }
 
 // dispatchWithSensitive 在统一分发前对敏感方法补充二次验证，使各调用入口行为一致。
@@ -96,7 +115,6 @@ func serveWebSocket(c *gin.Context) {
 	}
 	defer conn.Close()
 
-	meta := buildContextMeta(c)
 	for {
 		var req rpc.JsonRpcRequest
 		if err := conn.ReadJSON(&req); err != nil {
@@ -114,7 +132,12 @@ func serveWebSocket(c *gin.Context) {
 			continue
 		}
 		// 同步写：SafeConn 内部有锁，串行写避免响应乱序与并发竞态。
-		conn.WriteJSON(dispatchWithSensitive(context.Background(), c, meta, &req))
+		meta := buildContextMetaForPrincipal(c, api.IdentifyPrincipal(c))
+		resp, guard := dispatchForPublication(c, meta, &req)
+		resp = checkPublication(c, resp, guard, nil)
+		if err := conn.WriteJSON(resp); err != nil {
+			break
+		}
 	}
 }
 
@@ -131,12 +154,21 @@ func servePost(c *gin.Context) {
 	}
 	meta := buildContextMeta(c)
 
-	responses := make([]*rpc.JsonRpcResponse, 0, len(requests))
-	for _, rreq := range requests {
-		responses = append(responses, dispatchWithSensitive(c.Request.Context(), c, meta, rreq))
+	responses := make([]*rpc.JsonRpcResponse, len(requests))
+	guards := make([]monitoring, len(requests))
+	needsCheck := false
+	for i, rreq := range requests {
+		responses[i], guards[i] = dispatchForPublication(c, meta, rreq)
+		needsCheck = needsCheck || guards[i].Version != ""
+	}
+	if needsCheck {
+		current := &rpc.ContextMeta{Principal: api.IdentifyPrincipal(c), TempShareValid: api.HasTempAccess(c)}
+		for i, resp := range responses {
+			responses[i] = checkPublication(c, resp, guards[i], current)
+		}
 	}
 	// 单条直接对象，批量数组（符合 JSON-RPC 2.0）。
-	if len(responses) == 1 {
+	if len(responses) == 1 && !bytes.HasPrefix(bytes.TrimSpace(body), []byte("[")) {
 		c.JSON(http.StatusOK, responses[0])
 	} else {
 		c.JSON(http.StatusOK, responses)
@@ -152,7 +184,10 @@ func buildContextMeta(c *gin.Context) *rpc.ContextMeta {
 	if p == nil {
 		p = api.IdentifyPrincipal(c)
 	}
+	return buildContextMetaForPrincipal(c, p)
+}
 
+func buildContextMetaForPrincipal(c *gin.Context, p *rpc.Principal) *rpc.ContextMeta {
 	meta := &rpc.ContextMeta{
 		Principal:  p,
 		Permission: p.PrimaryRole(), // 兼容现有 handler 与 Dispatch
@@ -182,23 +217,6 @@ func buildContextMeta(c *gin.Context) *rpc.ContextMeta {
 	}
 
 	// 临时分享访问许可。
-	meta.TempShareValid = hasTempShareAccess(c)
+	meta.TempShareValid = api.HasTempAccess(c)
 	return meta
-}
-
-// hasTempShareAccess 校验 temp_key cookie 是否为有效的临时分享访问许可。
-func hasTempShareAccess(c *gin.Context) bool {
-	tempKey, err := c.Cookie("temp_key")
-	if err != nil || tempKey == "" {
-		return false
-	}
-	expireAt, err := config.GetAs[int64]("tempory_share_token_expire_at", 0)
-	if err != nil {
-		return false
-	}
-	allowKey, err := config.GetAs[string]("tempory_share_token", "")
-	if err != nil || allowKey == "" || tempKey != allowKey {
-		return false
-	}
-	return expireAt >= time.Now().Unix()
 }
