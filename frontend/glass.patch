@@ -1,5 +1,5 @@
 diff --git a/komari-theme.json b/komari-theme.json
-index ef4fe16..793aae9 100644
+index ef4fe16..83aef4c 100644
 --- a/komari-theme.json
 +++ b/komari-theme.json
 @@ -2,7 +2,7 @@
@@ -7,7 +7,7 @@ index ef4fe16..793aae9 100644
    "short": "Glass",
    "description": "一个轻量的Komari主题。",
 -  "version": "1.2.7",
-+  "version": "1.2.10",
++  "version": "1.2.11",
    "author": "mengying",
    "url": "https://github.com/imengying/Komari-Glass",
    "preview": "dist/preview.png",
@@ -1253,7 +1253,7 @@ index bb327e9..1da2702 100644
          ) : null}
        </div>
 diff --git a/src/contexts/AppProvider.tsx b/src/contexts/AppProvider.tsx
-index ca33e5f..2230c6c 100644
+index ca33e5f..e245999 100644
 --- a/src/contexts/AppProvider.tsx
 +++ b/src/contexts/AppProvider.tsx
 @@ -29,11 +29,11 @@ import {
@@ -1554,25 +1554,25 @@ index ca33e5f..2230c6c 100644
 +  useEffect(() => {
 +    const suspend = () => {
 +      clearMonitoring();
++      polling.current = null;
 +      setPublicInfo(null);
 +      setLoading(true);
 +    };
-+    const revalidate = () => {
-+      if (document.visibilityState === "visible") {
-+        suspend();
-+        void refresh();
-+      }
++    const onVisibilityChange = () => {
++      if (document.visibilityState === "visible") void syncVisibility(false);
 +    };
 +    const onPageShow = (event: PageTransitionEvent) => {
-+      if (event.persisted) revalidate();
++      if (event.persisted) onVisibilityChange();
 +    };
 +    const onAuthChange = (event: StorageEvent) => {
-+      if (event.key === "komari-auth-changed") revalidate();
++      if (event.key !== "komari-auth-changed") return;
++      suspend();
++      if (document.visibilityState === "visible") void refresh();
 +    };
 +    const timer = window.setInterval(() => {
 +      if (!document.hidden) void syncVisibility(false);
 +    }, 2000);
-+    document.addEventListener("visibilitychange", revalidate);
++    document.addEventListener("visibilitychange", onVisibilityChange);
 +    window.addEventListener("pagehide", suspend);
 +    window.addEventListener("pageshow", onPageShow);
 +    window.addEventListener("storage", onAuthChange);
@@ -1580,7 +1580,7 @@ index ca33e5f..2230c6c 100644
 +      ++requestSequence.current;
 +      monitoring.current?.abort();
 +      window.clearInterval(timer);
-+      document.removeEventListener("visibilitychange", revalidate);
++      document.removeEventListener("visibilitychange", onVisibilityChange);
 +      window.removeEventListener("pagehide", suspend);
 +      window.removeEventListener("pageshow", onPageShow);
 +      window.removeEventListener("storage", onAuthChange);

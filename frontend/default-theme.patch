@@ -1316,7 +1316,7 @@ index 20a06be..1b95903 100644
  
    return (
 diff --git a/src/contexts/PublicInfoContext.tsx b/src/contexts/PublicInfoContext.tsx
-index ece82ec..f26a09c 100644
+index ece82ec..a8b0b8b 100644
 --- a/src/contexts/PublicInfoContext.tsx
 +++ b/src/contexts/PublicInfoContext.tsx
 @@ -1,6 +1,7 @@
@@ -1398,21 +1398,21 @@ index ece82ec..f26a09c 100644
 +      setIsLoading(true);
 +      getRPC2Client().disconnect();
 +    };
-+    const revalidate = () => {
-+      if (document.visibilityState !== "visible") return;
-+      suspend();
-+      void refresh();
++    const onVisibilityChange = () => {
++      if (document.visibilityState === "visible") void refresh();
 +    };
 +    const onPageShow = (event: PageTransitionEvent) => {
-+      if (event.persisted) revalidate();
++      if (event.persisted) onVisibilityChange();
 +    };
 +    const onAuthChange = (event: StorageEvent) => {
-+      if (event.key === "komari-auth-changed") revalidate();
++      if (event.key !== "komari-auth-changed") return;
++      suspend();
++      onVisibilityChange();
 +    };
 +    const interval = window.setInterval(() => {
 +      if (!document.hidden) void refresh();
 +    }, 2000);
-+    document.addEventListener("visibilitychange", revalidate);
++    document.addEventListener("visibilitychange", onVisibilityChange);
 +    window.addEventListener("pagehide", suspend);
 +    window.addEventListener("pageshow", onPageShow);
 +    window.addEventListener("storage", onAuthChange);
@@ -1420,7 +1420,7 @@ index ece82ec..f26a09c 100644
 +      ++sequence.current;
 +      inFlight.current = false;
 +      window.clearInterval(interval);
-+      document.removeEventListener("visibilitychange", revalidate);
++      document.removeEventListener("visibilitychange", onVisibilityChange);
 +      window.removeEventListener("pagehide", suspend);
 +      window.removeEventListener("pageshow", onPageShow);
 +      window.removeEventListener("storage", onAuthChange);
