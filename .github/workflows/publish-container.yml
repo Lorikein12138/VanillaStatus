@@ -1,0 +1,121 @@
+name: Container Release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Published release tag
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: container-release
+  queue: max
+
+jobs:
+  publish-images:
+    name: Publish Docker Images
+    if: github.event_name == 'release' || github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ github.event.release.tag_name || inputs.version }}
+      DOCKERHUB_IMAGE: docker.io/lorikein12138/vanillastatus
+      GHCR_IMAGE: ghcr.io/lorikein12138/vanillastatus
+    steps:
+      - name: Validate release tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-r[1-9][0-9]*$ ]]; then
+            echo '::error::Expected a VanillaStatus release tag such as 1.6.2-r2.'
+            exit 1
+          fi
+          draft=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$VERSION" --jq .draft)
+          test "$draft" = false
+
+      - name: Checkout release
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.VERSION }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify release source
+        id: source
+        run: |
+          revision=$(git rev-parse HEAD)
+          git merge-base --is-ancestor "$revision" refs/remotes/origin/master
+          # Earlier releases bundled a third-party theme and must not be mirrored.
+          git merge-base --is-ancestor refs/tags/1.6.2-r2 "$revision"
+          if [[ "$GITHUB_EVENT_NAME" == release && "$revision" != "$GITHUB_SHA" ]]; then
+            echo '::error::The release tag no longer points to the event commit.'
+            exit 1
+          fi
+          docker_version=$(sed -n 's/^ARG VERSION=//p' Dockerfile)
+          baseline=$(sed -n 's/^const KomariBaselineVersion = "\(.*\)"$/\1/p' utils/version.go)
+          revision_suffix=$(sed -n 's/^[[:space:]]*CurrentVersion = KomariBaselineVersion + "\(.*\)"$/\1/p' utils/version.go)
+          if [[ "$docker_version" != "$VERSION" || "$baseline$revision_suffix" != "$VERSION" ]]; then
+            echo '::error::The tag must match the Dockerfile and Go versions.'
+            exit 1
+          fi
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: lorikein12138
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build and push release image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        id: image
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          build-args: REVISION=${{ steps.source.outputs.revision }}
+          tags: |
+            ${{ env.DOCKERHUB_IMAGE }}:${{ env.VERSION }}
+            ${{ env.GHCR_IMAGE }}:${{ env.VERSION }}
+
+      - name: Verify tags and update latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE_DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          for image in "$DOCKERHUB_IMAGE" "$GHCR_IMAGE"; do
+            test "$(docker buildx imagetools inspect "$image:$VERSION" --format '{{.Manifest.Digest}}')" = "$IMAGE_DIGEST"
+          done
+          prerelease=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$VERSION" --jq .prerelease)
+          if [[ "$prerelease" == false ]]; then
+            latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+            if [[ "$latest" == "$VERSION" ]]; then
+              for image in "$DOCKERHUB_IMAGE" "$GHCR_IMAGE"; do
+                docker buildx imagetools create --tag "$image:latest" "$image@$IMAGE_DIGEST"
+                test "$(docker buildx imagetools inspect "$image:latest" --format '{{.Manifest.Digest}}')" = "$IMAGE_DIGEST"
+              done
+            fi
+          fi
+          printf 'Published %s at %s to Docker Hub and GHCR.\n' "$VERSION" "$IMAGE_DIGEST" >> "$GITHUB_STEP_SUMMARY"

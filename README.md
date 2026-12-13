@@ -11,7 +11,12 @@ VanillaStatus 是基于 [Komari](https://github.com/komari-monitor/komari) 二�
 
 VanillaStatus 使用 `<Komari 基线>-r<修订号>` 作为项目版本。同一基线上的每次发布递增修订号，例如 `1.6.2-r1`、`1.6.2-r2`。升级 Komari 基线后从 `r1` 重新开始。
 
-发布前同步更新 `utils/version.go` 和 `Dockerfile` 中的默认版本，待发布变更合入 `master` 后，在同一提交上构建产物并创建同名 Git 标签和 GitHub Release。生产 Compose 使用 `image: vanillastatus:latest`，部署时将该标签指向已验收的镜像。
+发布前同步更新 `utils/version.go` 和 `Dockerfile` 中的默认版本。变更合入 `master` 后，在同一提交上创建同名 Git 标签并发布 GitHub Release。工作流从发布标签构建 Linux amd64 镜像，并把同一构建推送到 Docker Hub 和 GHCR。只有 GitHub 的最新正式发布会更新两个仓库的 `latest` 标签。
+
+- Docker Hub 使用 `docker.io/lorikein12138/vanillastatus:<版本>`。
+- GHCR 使用 `ghcr.io/lorikein12138/vanillastatus:<版本>`。
+
+从 [Container Release](https://github.com/Lorikein12138/VanillaStatus/actions/workflows/publish-container.yml) 开始发布镜像。自动触发点是 GitHub Release 正式发布。已发布版本可以在 `master` 上手动运行同一工作流，填写版本标签补发。
 
 ## 开发与验证
 
@@ -33,7 +38,9 @@ go build -o vanillastatus .
 
 ## 镜像与部署
 
-可以从 GitHub Releases 下载离线镜像，也可以在 Linux 或 WSL 中从发布标签构建。以下以 `1.6.2-r2` 和 Linux amd64 为例。
+生产 Compose 使用 `image: docker.io/lorikein12138/vanillastatus:latest`。切换前备份 Compose 和持久化目录，并记录当前容器的镜像 ID。用 `docker compose pull komari` 拉取后，核对镜像摘要与发布工作流记录一致，再用 `docker compose up -d --pull never komari` 重建服务。回滚时可将保留的旧镜像重新标记为 `docker.io/lorikein12138/vanillastatus` 的 `latest`，并用同一条重建命令启动。
+
+需要离线交付时，可以在 Linux 或 WSL 中从发布标签构建。以下以 `1.6.2-r2` 和 Linux amd64 为例。
 
 ```bash
 version=1.6.2-r2
@@ -44,12 +51,12 @@ docker build --platform linux/amd64 \
 docker save "vanillastatus:$version" | gzip > "vanillastatus-$version-linux-amd64.tar.gz"
 ```
 
-在部署主机导入镜像后更新本地 `latest` 标签。
+离线部署时，可以导入镜像并赋予生产 Compose 使用的镜像名。
 
 ```bash
 version=1.6.2-r2
 docker load --input "vanillastatus-$version-linux-amd64.tar.gz"
-docker image tag "vanillastatus:$version" vanillastatus:latest
+docker image tag "vanillastatus:$version" docker.io/lorikein12138/vanillastatus:latest
 ```
 
 镜像沿用 `/app/data` 持久化目录、`25774` 容器端口和 `server` 启动命令。镜像随附项目的默认界面。Glass 等第三方主题由站点在后台主题页独立安装和维护，已安装的主题保存在 `/app/data/theme`，升级镜像时沿用原有数据挂载。第三方主题是否收起隐藏字段对应的界面元素取决于主题本身，访客响应始终由服务端按权限过滤。
