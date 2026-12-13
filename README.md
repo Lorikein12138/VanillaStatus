@@ -31,12 +31,12 @@ go build -o vanillastatus .
 
 管理员可在后台的「系统设置 → 访客可见性」调整全站访客字段。未配置时沿用 Komari 基线的公开范围。只向管理员展示账单时，关闭「账单」整类并保存。既有的私有站点、隐藏节点与 IP 脱敏规则会继续限制访客访问。
 
-### 镜像和 Glass 主题
+## 镜像与部署
 
-可以从 GitHub Releases 下载离线镜像和 Glass 安装包，也可以在 Linux 或 WSL 中从发布标签构建。以下以 `1.6.2-r1` 和 Linux amd64 为例。
+可以从 GitHub Releases 下载离线镜像，也可以在 Linux 或 WSL 中从发布标签构建。以下以 `1.6.2-r2` 和 Linux amd64 为例。
 
 ```bash
-version=1.6.2-r1
+version=1.6.2-r2
 git switch --detach "$version"
 docker build --platform linux/amd64 \
   --build-arg REVISION="$(git rev-parse HEAD)" \
@@ -47,12 +47,12 @@ docker save "vanillastatus:$version" | gzip > "vanillastatus-$version-linux-amd6
 在部署主机导入镜像后更新本地 `latest` 标签。
 
 ```bash
-version=1.6.2-r1
+version=1.6.2-r2
 docker load --input "vanillastatus-$version-linux-amd64.tar.gz"
 docker image tag "vanillastatus:$version" vanillastatus:latest
 ```
 
-镜像沿用 `/app/data` 持久化目录、`25774` 容器端口和 `server` 启动命令。Glass 安装包位于镜像内的 `/usr/share/vanillastatus/Glass.zip`。运行新版镜像后，从容器复制安装包并在后台主题页上传。已经安装的旧 Glass 需要同步升级，才能根据字段是否可见收起卡片和图表。主题保留 `Glass` 标识，如原目录有额外静态资源，升级前先备份并按需恢复。
+镜像沿用 `/app/data` 持久化目录、`25774` 容器端口和 `server` 启动命令。镜像随附项目的默认界面。Glass 等第三方主题由站点在后台主题页独立安装和维护，已安装的主题保存在 `/app/data/theme`，升级镜像时沿用原有数据挂载。第三方主题是否收起隐藏字段对应的界面元素取决于主题本身，访客响应始终由服务端按权限过滤。
 
 升级前备份持久化数据、Compose 配置和现有主题。回滚时换回原镜像和原主题。旧版 Komari 会按其原有规则向访客返回数据，可能重新公开账单。需要维持账单保密时，先将回滚实例置于私有站点模式并撤销临时分享，再恢复公网流量。
 

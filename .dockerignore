@@ -19,7 +19,6 @@
 !protocol/**
 !scripts/
 !scripts/build-default-theme.sh
-!scripts/build-glass-theme.sh
 !utils/
 !utils/**
 !web/
