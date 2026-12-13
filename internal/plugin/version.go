@@ -9,7 +9,7 @@ import (
 )
 
 // CheckKomariVersion validates a manifest komari constraint against the
-// running server version. Supported constraints: empty (any version),
+// Komari baseline. Supported constraints: empty (any version),
 // "x.y.z" (exact), and ">=x.y.z", ">x.y.z", "<=x.y.z", "<x.y.z". An optional
 // leading "v" is accepted.
 func CheckKomariVersion(constraint string) error {
@@ -30,13 +30,12 @@ func CheckKomariVersion(constraint string) error {
 	if err != nil {
 		return fmt.Errorf("invalid komari version constraint %q: %w", constraint, err)
 	}
-	have, err := parseSemver(utils.CurrentVersion)
+	have, err := parseSemver(utils.KomariBaselineVersion)
 	if err != nil {
-		// A malformed server version must not block plugin loading.
-		return nil
+		return fmt.Errorf("invalid Komari baseline %q: %w", utils.KomariBaselineVersion, err)
 	}
 	if !satisfies(compareSemver(have, want), op) {
-		return fmt.Errorf("plugin requires komari %s, running %s", constraint, utils.CurrentVersion)
+		return fmt.Errorf("plugin requires komari %s, running baseline %s", constraint, utils.KomariBaselineVersion)
 	}
 	return nil
 }

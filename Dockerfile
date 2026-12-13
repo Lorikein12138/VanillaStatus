@@ -1,3 +1,6 @@
+ARG VERSION=1.6.2-r1
+ARG REVISION=unknown
+
 FROM node:24-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS frontend-tools
 
 WORKDIR /src
@@ -25,14 +28,14 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 COPY --from=default-theme /src/web/public/defaultTheme/ ./web/public/defaultTheme/
-ARG VERSION=1.6.2-vanillastatus.1
-ARG REVISION=unknown
+ARG VERSION
+ARG REVISION
 RUN go build -trimpath -ldflags="-s -w -X github.com/komari-monitor/komari/utils.CurrentVersion=${VERSION} -X github.com/komari-monitor/komari/utils.VersionHash=${REVISION}" -o /out/komari .
 
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 
-ARG VERSION=1.6.2-vanillastatus.1
-ARG REVISION=unknown
+ARG VERSION
+ARG REVISION
 LABEL org.opencontainers.image.title="VanillaStatus" \
       org.opencontainers.image.source="https://github.com/Lorikein12138/VanillaStatus" \
       org.opencontainers.image.version="${VERSION}" \
