@@ -1,6 +1,10 @@
 package plugin
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/komari-monitor/komari/utils"
+)
 
 func TestCheckKomariVersion(t *testing.T) {
 	tests := []struct {
@@ -8,15 +12,15 @@ func TestCheckKomariVersion(t *testing.T) {
 		wantErr    bool
 	}{
 		{"", false},
-		{"0.0.1", false},
-		{"v0.0.1", false},
-		{">=0.0.1", false},
-		{">0.0.1", true},
-		{"<1.0.0", false},
-		{"<=0.0.1", false},
+		{utils.KomariBaselineVersion, false},
+		{"v" + utils.KomariBaselineVersion, false},
+		{">=" + utils.KomariBaselineVersion, false},
+		{">" + utils.KomariBaselineVersion, true},
+		{"<" + utils.KomariBaselineVersion, true},
+		{"<=" + utils.KomariBaselineVersion, false},
 		{">=99.0.0", true},
-		{"0.1", true}, // 0.1.0 > 0.0.1
-		{"1", true},   // 1.0.0 > 0.0.1
+		{"0.1", true},
+		{">=1", false},
 		{"1.2.3.4", true},
 		{"abc", true},
 		{">", true},
