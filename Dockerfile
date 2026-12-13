@@ -1,4 +1,4 @@
-ARG VERSION=1.6.2-r1
+ARG VERSION=1.6.2-r2
 ARG REVISION=unknown
 
 FROM node:24-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS frontend-tools
@@ -14,12 +14,6 @@ COPY scripts/build-default-theme.sh ./scripts/
 COPY frontend/default-theme.patch ./frontend/
 RUN bash scripts/build-default-theme.sh
 
-FROM frontend-tools AS glass-theme
-RUN npm install --global bun@1.4.2
-COPY scripts/build-glass-theme.sh ./scripts/
-COPY frontend/glass.patch ./frontend/
-RUN bash scripts/build-glass-theme.sh /src/Glass.zip
-
 FROM golang:1.25-bookworm@sha256:3b4a11519ad929d1e1d261a12cff056f0c85b735253d7d861346b9c6f8b36437 AS server
 
 WORKDIR /src
@@ -32,7 +26,7 @@ ARG VERSION
 ARG REVISION
 RUN go build -trimpath -ldflags="-s -w -X github.com/komari-monitor/komari/utils.CurrentVersion=${VERSION} -X github.com/komari-monitor/komari/utils.VersionHash=${REVISION}" -o /out/komari .
 
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
 ARG VERSION
 ARG REVISION
@@ -51,6 +45,3 @@ ENV GIN_MODE=release \
     GODEBUG=disablethp=1
 EXPOSE 25774
 CMD ["/app/komari", "server"]
-
-FROM runtime
-COPY --from=glass-theme /src/Glass.zip /usr/share/vanillastatus/Glass.zip

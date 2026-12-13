@@ -4,6 +4,6 @@ package utils
 const KomariBaselineVersion = "1.6.2"
 
 var (
-	CurrentVersion = KomariBaselineVersion + "-r1"
+	CurrentVersion = KomariBaselineVersion + "-r2"
 	VersionHash    = "unknown"
 )
