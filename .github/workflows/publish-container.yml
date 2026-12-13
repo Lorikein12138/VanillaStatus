@@ -113,7 +113,7 @@ jobs:
             latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
             if [[ "$latest" == "$VERSION" ]]; then
               for image in "$DOCKERHUB_IMAGE" "$GHCR_IMAGE"; do
-                docker buildx imagetools create --tag "$image:latest" "$image@$IMAGE_DIGEST"
+                docker buildx imagetools create --prefer-index=false --tag "$image:latest" "$image@$IMAGE_DIGEST"
                 test "$(docker buildx imagetools inspect "$image:latest" --format '{{.Manifest.Digest}}')" = "$IMAGE_DIGEST"
               done
             fi
