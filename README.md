@@ -38,7 +38,7 @@ go build -o vanillastatus .
 
 ## 镜像与部署
 
-生产 Compose 使用 `image: lorikein12138/vanillastatus:latest`。切换前备份 Compose 和持久化目录，并记录当前容器的镜像 ID。用 `docker compose pull komari` 拉取后，核对镜像摘要与发布工作流记录一致，再用 `docker compose up -d --pull never komari` 重建服务。回滚时可将保留的旧镜像重新标记为 `lorikein12138/vanillastatus` 的 `latest`，并用同一条重建命令启动。
+生产 Compose 使用 `image: lorikein12138/vanillastatus:latest`。切换前备份 Compose 和持久化目录，并记录当前容器的镜像 ID。用 `docker compose pull --policy always komari` 拉取后，核对镜像摘要与发布工作流记录一致，再用 `docker compose up -d --pull never komari` 重建服务。回滚时可将保留的旧镜像重新标记为 `lorikein12138/vanillastatus` 的 `latest`，并用同一条重建命令启动。
 
 需要离线交付时，可以在 Linux 或 WSL 中从发布标签构建。以下以 `1.6.2-r2` 和 Linux amd64 为例。
 
