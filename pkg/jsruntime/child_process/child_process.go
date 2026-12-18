@@ -231,6 +231,16 @@ func (m *Module) childOutputLimit(options childCommandOptions) int {
 func (m *Module) spawnChild(vm *moejs.Runtime, command string, arguments []string, options childCommandOptions) *engine.Object {
 	child := events.NewEmitter(vm)
 	cmd, cancel := childExecCommand(command, arguments, options)
+	terminated := make(chan struct{})
+	markTerminated := sync.OnceFunc(func() { close(terminated) })
+	cancelCommand := cmd.Cancel
+	cmd.Cancel = func() error {
+		err := cancelCommand()
+		if err == nil {
+			markTerminated()
+		}
+		return err
+	}
 	cmd.Dir = options.cwd
 	cmd.Env = options.env
 	// Own the read ends so cmd.Wait can reap the child without closing a
@@ -306,6 +316,7 @@ func (m *Module) spawnChild(vm *moejs.Runtime, command string, arguments []strin
 			err = cmd.Process.Signal(os.Interrupt)
 		}
 		if err == nil {
+			markTerminated()
 			_ = native.Set(vm, child, "killed", true)
 		}
 		return native.From(vm, err == nil), nil
@@ -345,10 +356,23 @@ func (m *Module) spawnChild(vm *moejs.Runtime, command string, arguments []strin
 				return events.Emit(vm, child, "exit", exitCode, moejs.Null())
 			})
 		})
-		// A descendant may keep an inherited write end open indefinitely.
-		timer := time.AfterFunc(m.runtime.Timeout(), closeOutputs)
-		<-stdoutDone
-		<-stderrDone
+		// A descendant may keep a write end open after the child exits.
+		// On explicit termination, give queued output a short drain window.
+		timer := time.NewTimer(m.runtime.Timeout())
+		termination := terminated
+		for stdoutDone != nil || stderrDone != nil {
+			select {
+			case <-stdoutDone:
+				stdoutDone = nil
+			case <-stderrDone:
+				stderrDone = nil
+			case <-termination:
+				termination = nil
+				timer.Reset(min(m.runtime.Timeout(), 100*time.Millisecond))
+			case <-timer.C:
+				closeOutputs()
+			}
+		}
 		timer.Stop()
 		m.runtime.RemoveResource(resourceID)
 		m.runtime.RunOnLoop(func(vm *moejs.Runtime) {

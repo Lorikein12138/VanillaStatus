@@ -736,6 +736,43 @@ func TestChildProcessSpawnClosesAfterTermination(t *testing.T) {
 	}
 }
 
+func TestChildProcessTerminationWithInheritedPipes(t *testing.T) {
+	for _, mode := range []string{"timeout", "kill"} {
+		t.Run(mode, func(t *testing.T) {
+			jsRuntime, err := New(`
+				function verify(command, env, mode) {
+					const kill = mode === "kill";
+					const child = require("child_process").spawn(command, ["-test.run=^TestNodeChildProcessHelper$"], {
+						env, encoding: "utf8", timeout: kill ? 0 : 1500
+					});
+					return new Promise((resolve, reject) => {
+						let out = "", err = "", ends = 0;
+						function ready() {
+							return out.startsWith("stdout-ready") && err === "stderr-ready";
+						}
+						function maybeKill() {
+							if (kill && ready() && !child.killed && !child.kill("SIGKILL")) reject(new Error("kill failed"));
+						}
+						child.stdout.on("data", data => { out += data; maybeKill(); });
+						child.stderr.on("data", data => { err += data; maybeKill(); });
+						child.stdout.on("end", () => ends++);
+						child.stderr.on("end", () => ends++);
+						child.on("error", reject);
+						child.on("close", code => resolve(code !== 0 && ready() && ends === 2 && child.killed === kill));
+					});
+				}
+			`, Options{NodeJS: true, AllowExec: true, BaseDir: t.TempDir(), Console: io.Discard, Timeout: 4 * time.Second})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer jsRuntime.Close()
+			if err := jsRuntime.Call("verify", os.Args[0], childHelperEnvironment("wait-for-writer"), mode); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestChildProcessOutputLimitAndExitCode(t *testing.T) {
 	jsRuntime, err := New(`
 		function execFile(command, environment, maxBuffer) {
@@ -989,12 +1026,31 @@ func TestNodeChildProcessHelper(t *testing.T) {
 	case "output":
 		_, _ = io.WriteString(os.Stdout, strings.Repeat("x", 4096))
 		os.Exit(0)
-	case "inherited-streams":
+	case "inherited-streams", "wait-for-writer":
 		cmd := exec.Command(os.Args[0], "-test.run=^TestNodeChildProcessHelper$")
-		cmd.Env = append(os.Environ(), childHelperModeEnvironment+"=streams")
+		mode := "streams"
+		if os.Getenv(childHelperModeEnvironment) == "wait-for-writer" {
+			mode = "long-lived-writer"
+		}
+		cmd.Env = append(os.Environ(), childHelperModeEnvironment+"="+mode)
 		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		cmd.Dir = os.TempDir()
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
+		}
+		if mode == "long-lived-writer" {
+			_ = cmd.Wait()
+		}
+		os.Exit(0)
+	case "long-lived-writer":
+		_, _ = io.WriteString(os.Stderr, "stderr-ready")
+		_, _ = io.WriteString(os.Stdout, "stdout-ready")
+		// Exit on pipe closure, with a hard limit even if the reader leaks.
+		for deadline := time.Now().Add(12 * time.Second); time.Now().Before(deadline); {
+			if _, err := io.WriteString(os.Stdout, "."); err != nil {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
 		}
 		os.Exit(0)
 	case "streams":
