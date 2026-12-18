@@ -4,17 +4,28 @@ on:
   pull_request:
     branches: [master]
     types: [opened, synchronize, reopened]
+  push:
+    branches: [master]
+    paths:
+      - 'go.mod'
+      - 'go.sum'
+      - 'frontend/**'
+      - 'scripts/build-default-theme.sh'
+      - 'Dockerfile'
+      - '.github/workflows/ci.yml'
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number }}
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
   cancel-in-progress: true
 
 jobs:
   backend-checks:
     name: Backend Checks
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/master'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -26,6 +37,16 @@ jobs:
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
+          package-manager-cache: false
+      # The pinned frontend commit is declared in the script, and the patch can change its lockfile.
+      # Cache only content-addressed npm downloads, leaving installation and build unconditional.
+      - name: Restore npm downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.npm/_cacache
+          key: npm-${{ runner.os }}-${{ runner.arch }}-node24-${{ hashFiles('scripts/build-default-theme.sh', 'frontend/default-theme.patch') }}
+          restore-keys: |
+            npm-${{ runner.os }}-${{ runner.arch }}-node24-
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:

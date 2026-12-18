@@ -7,7 +7,7 @@ frontend_commit=1dba84a866b326a47d549c3cbee3aa09e2d024cc
 build_dir=$(mktemp -d)
 trap 'rm -rf -- "$build_dir"' EXIT
 
-git -C "$build_dir" init --quiet
+git -C "$build_dir" init --quiet --initial-branch=master
 git -C "$build_dir" fetch --quiet --depth=1 https://github.com/komari-monitor/komari-web.git "$frontend_commit"
 git -C "$build_dir" checkout --quiet --detach FETCH_HEAD
 git -C "$build_dir" apply --check "$project_dir/frontend/default-theme.patch"
