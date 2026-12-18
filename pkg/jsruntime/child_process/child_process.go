@@ -233,10 +233,30 @@ func (m *Module) spawnChild(vm *moejs.Runtime, command string, arguments []strin
 	cmd, cancel := childExecCommand(command, arguments, options)
 	cmd.Dir = options.cwd
 	cmd.Env = options.env
-	stdin, stdinErr := cmd.StdinPipe()
-	stdoutReader, stdoutErr := cmd.StdoutPipe()
-	stderrReader, stderrErr := cmd.StderrPipe()
-	if err := errors.Join(stdinErr, stdoutErr, stderrErr); err != nil {
+	// Own the read ends so cmd.Wait can reap the child without closing a
+	// stream that still contains data or is inherited by another process.
+	stdoutReader, stdoutWriter, err := os.Pipe()
+	if err != nil {
+		cancel()
+		panic(native.GoError(vm, err))
+	}
+	defer stdoutWriter.Close()
+	stderrReader, stderrWriter, err := os.Pipe()
+	if err != nil {
+		stdoutReader.Close()
+		cancel()
+		panic(native.GoError(vm, err))
+	}
+	defer stderrWriter.Close()
+	cmd.Stdout, cmd.Stderr = stdoutWriter, stderrWriter
+	closeOutputs := func() {
+		stdoutReader.Close()
+		stderrReader.Close()
+	}
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		closeOutputs()
+		cancel()
 		panic(native.GoError(vm, err))
 	}
 	stdinStream, stdout, stderr := m.childStreams(vm, stdin)
@@ -250,6 +270,7 @@ func (m *Module) spawnChild(vm *moejs.Runtime, command string, arguments []strin
 	_ = native.Set(vm, child, "killed", false)
 	_ = native.Set(vm, child, "connected", false)
 	if err := cmd.Start(); err != nil {
+		closeOutputs()
 		cancel()
 		m.runtime.Loop().SetTimeout(func(vm *moejs.Runtime) {
 			_ = m.runtime.RunJob(vm, "child_process.spawn", func() error {
@@ -259,14 +280,15 @@ func (m *Module) spawnChild(vm *moejs.Runtime, command string, arguments []strin
 		return child
 	}
 	_ = native.Set(vm, child, "pid", cmd.Process.Pid)
+	stopped := make(chan struct{})
 	resourceID := m.runtime.AddResource(func() {
+		close(stopped)
 		_ = cmd.Process.Kill()
 		cancel()
+		closeOutputs()
 	})
 	if resourceID == 0 {
 		_ = stdin.Close()
-		_ = stdoutReader.Close()
-		_ = stderrReader.Close()
 		go func() {
 			_ = cmd.Wait()
 		}()
@@ -304,12 +326,11 @@ func (m *Module) spawnChild(vm *moejs.Runtime, command string, arguments []strin
 		}
 		return native.From(vm, false), nil
 	}))
-	m.pipeChildOutput(vm, stdoutReader, stdout, options.encoding)
-	m.pipeChildOutput(vm, stderrReader, stderr, options.encoding)
+	stdoutDone := m.pipeChildOutput(vm, stdoutReader, stdout, options.encoding, stopped)
+	stderrDone := m.pipeChildOutput(vm, stderrReader, stderr, options.encoding, stopped)
 	go func() {
 		err := cmd.Wait()
 		cancel()
-		m.runtime.RemoveResource(resourceID)
 		exitCode := 0
 		if err != nil {
 			if exitError, ok := err.(*exec.ExitError); ok {
@@ -321,9 +342,17 @@ func (m *Module) spawnChild(vm *moejs.Runtime, command string, arguments []strin
 		m.runtime.RunOnLoop(func(vm *moejs.Runtime) {
 			_ = m.runtime.RunJob(vm, "child_process", func() error {
 				_ = native.Set(vm, child, "exitCode", exitCode)
-				if emitErr := events.Emit(vm, child, "exit", exitCode, moejs.Null()); emitErr != nil {
-					return emitErr
-				}
+				return events.Emit(vm, child, "exit", exitCode, moejs.Null())
+			})
+		})
+		// A descendant may keep an inherited write end open indefinitely.
+		timer := time.AfterFunc(m.runtime.Timeout(), closeOutputs)
+		<-stdoutDone
+		<-stderrDone
+		timer.Stop()
+		m.runtime.RemoveResource(resourceID)
+		m.runtime.RunOnLoop(func(vm *moejs.Runtime) {
+			_ = m.runtime.RunJob(vm, "child_process", func() error {
 				return events.Emit(vm, child, "close", exitCode, moejs.Null())
 			})
 		})
@@ -422,20 +451,22 @@ func childCallback(args []moejs.Value) moejs.Value {
 	}
 	return moejs.Undefined()
 }
-func (m *Module) pipeChildOutput(vm *moejs.Runtime, reader io.Reader, stream *engine.Object, encoding string) {
+func (m *Module) pipeChildOutput(vm *moejs.Runtime, reader *os.File, stream *engine.Object, encoding string, stopped <-chan struct{}) <-chan struct{} {
 	push, _ := checkedFunction(native.Get(vm, stream, "push"))
 	setEncoding, _ := checkedFunction(native.Get(vm, stream, "setEncoding"))
 	if encoding != "" && !native.IsNil(setEncoding) {
 		_, _ = native.Call(vm, setEncoding, engine.ObjectValue(stream), native.From(vm, encoding))
 	}
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
+		defer reader.Close()
 		data := make([]byte, 32*1024)
 		for {
 			count, err := reader.Read(data)
 			if count > 0 {
 				chunk := append([]byte(nil), data[:count]...)
-				delivered := make(chan struct {
-				})
+				delivered := make(chan struct{})
 				if !m.runtime.RunOnLoop(func(vm *moejs.Runtime) {
 					defer close(delivered)
 					_ = m.runtime.RunJob(vm, "child_process stream", func() error {
@@ -445,7 +476,11 @@ func (m *Module) pipeChildOutput(vm *moejs.Runtime, reader io.Reader, stream *en
 				}) {
 					return
 				}
-				<-delivered
+				select {
+				case <-delivered:
+				case <-stopped:
+					return
+				}
 			}
 			if err != nil {
 				m.runtime.RunOnLoop(func(vm *moejs.Runtime) {
@@ -458,6 +493,7 @@ func (m *Module) pipeChildOutput(vm *moejs.Runtime, reader io.Reader, stream *en
 			}
 		}
 	}()
+	return done
 }
 func (m *Module) execChild(vm *moejs.Runtime, command string, arguments []string, options childCommandOptions, callback moejs.Value) *engine.Object {
 	child := events.NewEmitter(vm)

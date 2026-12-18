@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -676,6 +677,65 @@ func TestChildProcessPermissionAndExecution(t *testing.T) {
 	}
 }
 
+func TestChildProcessSpawnDrainsOutputBeforeClose(t *testing.T) {
+	jsRuntime, err := New(`
+		function verify(command, env, count) {
+			const child = require("child_process").spawn(command, ["-test.run=^TestNodeChildProcessHelper$"], { env, encoding: "utf8" });
+			return new Promise((resolve, reject) => {
+				let stdout = "", stderr = "", ends = 0;
+				child.stdout.on("data", chunk => stdout += chunk);
+				child.stderr.on("data", chunk => stderr += chunk);
+				child.stdout.on("end", () => ends++);
+				child.stderr.on("end", () => ends++);
+				child.on("error", reject);
+				child.on("close", code => {
+					if (code !== 0 || ends !== 2 || stdout !== "o".repeat(count) || stderr !== "e".repeat(count)) {
+						reject(new Error(JSON.stringify({ code, ends, stdoutLength: stdout.length, stderrLength: stderr.length })));
+					} else {
+						resolve(true);
+					}
+				});
+			});
+		}
+	`, Options{NodeJS: true, AllowExec: true, BaseDir: t.TempDir(), Console: io.Discard, Timeout: 10 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer jsRuntime.Close()
+	for _, mode := range []string{"streams", "inherited-streams"} {
+		t.Run(mode, func(t *testing.T) {
+			if err := jsRuntime.Call("verify", os.Args[0], childHelperEnvironment(mode), childStreamBytes); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestChildProcessSpawnClosesAfterTermination(t *testing.T) {
+	jsRuntime, err := New(`
+		function verify(command, env, kill) {
+			const child = require("child_process").spawn(command, ["-test.run=^TestNodeChildProcessHelper$"], { env, timeout: kill ? 0 : 40 });
+			return new Promise((resolve, reject) => {
+				let ends = 0;
+				child.stdout.on("end", () => ends++);
+				child.stderr.on("end", () => ends++);
+				child.on("error", reject);
+				child.on("close", code => resolve(code !== 0 && ends === 2 && child.killed === kill));
+				if (kill && !child.kill("SIGKILL")) reject(new Error("kill failed"));
+			});
+		}
+	`, Options{NodeJS: true, AllowExec: true, BaseDir: t.TempDir(), Console: io.Discard, Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer jsRuntime.Close()
+	for _, kill := range []bool{false, true} {
+		if err := jsRuntime.Call("verify", os.Args[0], childHelperEnvironment("sleep"), kill); err != nil {
+			t.Fatalf("spawn termination (kill=%t): %v", kill, err)
+		}
+	}
+}
+
 func TestChildProcessOutputLimitAndExitCode(t *testing.T) {
 	jsRuntime, err := New(`
 		function execFile(command, environment, maxBuffer) {
@@ -908,6 +968,7 @@ func TestEvalRemainsInterruptible(t *testing.T) {
 }
 
 const childHelperModeEnvironment = "KOMARI_JSRUNTIME_CHILD_HELPER_MODE"
+const childStreamBytes = 128 * 1024
 
 func childHelperEnvironment(mode string) map[string]string {
 	environment := make(map[string]string)
@@ -927,6 +988,18 @@ func TestNodeChildProcessHelper(t *testing.T) {
 		return
 	case "output":
 		_, _ = io.WriteString(os.Stdout, strings.Repeat("x", 4096))
+		os.Exit(0)
+	case "inherited-streams":
+		cmd := exec.Command(os.Args[0], "-test.run=^TestNodeChildProcessHelper$")
+		cmd.Env = append(os.Environ(), childHelperModeEnvironment+"=streams")
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		os.Exit(0)
+	case "streams":
+		_, _ = io.WriteString(os.Stdout, strings.Repeat("o", childStreamBytes))
+		_, _ = io.WriteString(os.Stderr, strings.Repeat("e", childStreamBytes))
 		os.Exit(0)
 	case "exit":
 		os.Exit(7)
