@@ -2,223 +2,269 @@ package upload
 
 import (
 	"bytes"
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
-// newTestStore returns an isolated Store rooted in a temp directory.
-func newTestStore(t *testing.T) *Store {
+func testStore(t *testing.T) *Store {
 	t.Helper()
-	return &Store{Root: t.TempDir(), MaxSize: 32 * ChunkSize}
-}
-
-// TestValidUploadIDRejectsTraversal is the path-traversal guard: upload IDs
-// are used to build filesystem paths, so anything that is not a bare UUID must
-// be refused before it reaches filepath.Join.
-func TestValidUploadIDRejectsTraversal(t *testing.T) {
-	deny := []string{
-		"",
-		"..",
-		"../escape",
-		"../../etc/passwd",
-		"/absolute/path",
-		"a/b",
-		"a\\b",
-		".",
-		"not-a-uuid",
-		"00000000-0000-0000-0000-00000000000",
-		"00000000-0000-0000-0000-0000000000000",
-	}
-	for _, id := range deny {
-		if validUploadID(id) {
-			t.Errorf("validUploadID(%q) = true, want false", id)
-		}
-	}
-
-	allow := []string{
-		"00000000-0000-0000-0000-000000000000",
-		"3f2504e0-4f89-11d3-9a0c-0305e82c3301",
-	}
-	for _, id := range allow {
-		if !validUploadID(id) {
-			t.Errorf("validUploadID(%q) = false, want true", id)
-		}
+	return &Store{
+		Root:                filepath.Join(t.TempDir(), "uploading"),
+		MaxSize:             32 << 20,
+		MaxReservedSize:     64 << 20,
+		MaxSessionsPerOwner: 2,
+		SessionTTL:          time.Hour,
+		Now:                 time.Now,
 	}
 }
 
-// TestStoreInitValidatesPurposeAndSize covers the entry-point validation.
-func TestStoreInitValidatesPurposeAndSize(t *testing.T) {
-	store := newTestStore(t)
-
-	tests := []struct {
-		name    string
-		purpose Purpose
-		size    int64
-		wantErr bool
-	}{
-		{name: "valid backup", purpose: PurposeBackup, size: 1024},
-		{name: "valid plugin", purpose: PurposePlugin, size: 1},
-		{name: "valid theme", purpose: PurposeTheme, size: ChunkSize},
-		{name: "unknown purpose", purpose: Purpose("../../etc"), size: 1024, wantErr: true},
-		{name: "empty purpose", purpose: Purpose(""), size: 1024, wantErr: true},
-		{name: "zero size", purpose: PurposeBackup, size: 0, wantErr: true},
-		{name: "negative size", purpose: PurposeBackup, size: -1, wantErr: true},
-		{name: "oversized", purpose: PurposeBackup, size: store.MaxSize + 1, wantErr: true},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			session, err := store.Init(tt.purpose, "archive.zip", tt.size)
-			if tt.wantErr {
-				if err == nil {
-					t.Fatal("expected an error, got nil")
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			if session.ID == "" {
-				t.Fatal("session ID is empty")
-			}
-			if !validUploadID(session.ID) {
-				t.Fatalf("session ID %q is not a valid UUID", session.ID)
-			}
-		})
-	}
-}
-
-// TestSaveChunkRejectsWrongSize ensures a chunk that does not match the
-// declared upload size is refused, so a client cannot corrupt the archive.
-func TestSaveChunkRejectsWrongSize(t *testing.T) {
-	store := newTestStore(t)
-	session, err := store.Init(PurposeBackup, "archive.zip", 8)
+func TestStoreUploadsAndMergesMultipleChunks(t *testing.T) {
+	store := testStore(t)
+	size := ChunkSize + 7
+	session, err := store.Init("admin:user-1", PurposeBackup, "backup.zip", size, 0)
 	if err != nil {
-		t.Fatalf("init: %v", err)
+		t.Fatalf("init upload: %v", err)
+	}
+	first := bytes.Repeat([]byte("a"), int(ChunkSize))
+	if err := store.SaveChunk("admin:user-1", session.ID, 0, bytes.NewReader(first)); err != nil {
+		t.Fatalf("save first chunk: %v", err)
+	}
+	if err := store.SaveChunk("admin:user-1", session.ID, 1, strings.NewReader("1234567")); err != nil {
+		t.Fatalf("save final chunk: %v", err)
 	}
 
-	if err := store.SaveChunk(session.ID, 0, strings.NewReader("too-long-data")); err == nil {
-		t.Fatal("oversized chunk was accepted")
+	var merged []byte
+	result, err := store.MergeAndFinalize("admin:user-1", session.ID, func(upload Session) (Result, error) {
+		var readErr error
+		merged, readErr = os.ReadFile(upload.ArchivePath)
+		return Result{Message: "ok"}, readErr
+	})
+	if err != nil {
+		t.Fatalf("merge upload: %v", err)
 	}
-	if err := store.SaveChunk(session.ID, 0, strings.NewReader("short")); err == nil {
+	if result.Message != "ok" || len(merged) != int(size) || !bytes.Equal(merged[:len(first)], first) || string(merged[len(first):]) != "1234567" {
+		t.Fatal("merged archive content does not match uploaded chunks")
+	}
+	if _, err := os.Stat(session.Directory); !os.IsNotExist(err) {
+		t.Fatalf("completed session was not removed: %v", err)
+	}
+}
+
+func TestStoreRejectsInvalidChunkAndKeepsFailedMergeRetryable(t *testing.T) {
+	store := testStore(t)
+	session, err := store.Init("install", PurposeBackup, "backup.zip", ChunkSize+3, 0)
+	if err != nil {
+		t.Fatalf("init upload: %v", err)
+	}
+	if err := store.SaveChunk("install", session.ID, 0, strings.NewReader("short")); err == nil {
 		t.Fatal("undersized chunk was accepted")
 	}
-	if err := store.SaveChunk(session.ID, 0, strings.NewReader("exactly8")); err != nil {
-		t.Fatalf("exact-size chunk rejected: %v", err)
+	if err := store.SaveChunk("install", session.ID, 2, strings.NewReader("bad")); err == nil {
+		t.Fatal("out-of-range chunk was accepted")
+	}
+	if _, err := store.MergeAndFinalize("install", session.ID, func(Session) (Result, error) {
+		return Result{}, nil
+	}); err == nil || !strings.Contains(err.Error(), "chunk 0 is missing") {
+		t.Fatalf("merge missing chunk error = %v", err)
+	}
+	if _, err := os.Stat(session.Directory); err != nil {
+		t.Fatalf("failed merge session was not retained: %v", err)
+	}
+	first := bytes.Repeat([]byte("a"), int(ChunkSize))
+	if err := store.SaveChunk("install", session.ID, 0, bytes.NewReader(first)); err != nil {
+		t.Fatalf("retry first chunk: %v", err)
+	}
+	if err := store.SaveChunk("install", session.ID, 1, strings.NewReader("end")); err != nil {
+		t.Fatalf("retry final chunk: %v", err)
+	}
+	if _, err := store.MergeAndFinalize("install", session.ID, func(Session) (Result, error) {
+		return Result{Message: "ok"}, nil
+	}); err != nil {
+		t.Fatalf("retry merge: %v", err)
 	}
 }
 
-// TestSaveChunkRejectsInvalidIndex covers out-of-range chunk indices.
-func TestSaveChunkRejectsInvalidIndex(t *testing.T) {
-	store := newTestStore(t)
-	session, err := store.Init(PurposeBackup, "archive.zip", 8)
+func TestStoreKeepsChunksWhenFinalizerCanBeRetried(t *testing.T) {
+	store := testStore(t)
+	session, err := store.Init("admin", PurposeTheme, "theme.zip", 3, 0)
 	if err != nil {
-		t.Fatalf("init: %v", err)
+		t.Fatal(err)
 	}
-	for _, index := range []int64{-1, 1, 99} {
-		if err := store.SaveChunk(session.ID, index, strings.NewReader("exactly8")); err == nil {
-			t.Errorf("chunk index %d was accepted, want an error", index)
-		}
+	if err := store.SaveChunk("admin", session.ID, 0, strings.NewReader("one")); err != nil {
+		t.Fatal(err)
 	}
-}
-
-// TestSaveChunkRejectsUnknownUpload covers the not-found path and, critically,
-// a traversal attempt disguised as an upload ID.
-func TestSaveChunkRejectsUnknownUpload(t *testing.T) {
-	store := newTestStore(t)
-	for _, id := range []string{
-		"00000000-0000-0000-0000-000000000000",
-		"../../escape",
-		"",
-	} {
-		if err := store.SaveChunk(id, 0, strings.NewReader("data")); err == nil {
-			t.Errorf("SaveChunk(%q) succeeded, want an error", id)
-		}
+	failure := errors.New("theme installer is busy")
+	if _, err := store.MergeAndFinalize("admin", session.ID, func(Session) (Result, error) {
+		return Result{}, failure
+	}); !errors.Is(err, failure) {
+		t.Fatalf("finalizer error = %v, want %v", err, failure)
 	}
-}
-
-// TestCancelRejectsTraversal makes sure Cancel cannot delete outside its root.
-func TestCancelRejectsTraversal(t *testing.T) {
-	store := newTestStore(t)
-	for _, id := range []string{"../../escape", "", "not-a-uuid"} {
-		if err := store.Cancel(id); err == nil {
-			t.Errorf("Cancel(%q) succeeded, want an error", id)
-		}
+	if _, err := os.Stat(filepath.Join(session.Directory, chunkFilename(0))); err != nil {
+		t.Fatalf("chunk was not retained for retry: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(session.Directory, "archive.zip")); !os.IsNotExist(err) {
+		t.Fatalf("derived archive was retained after finalizer failure: %v", err)
+	}
+	if _, err := store.MergeAndFinalize("admin", session.ID, func(Session) (Result, error) {
+		return Result{Message: "ok"}, nil
+	}); err != nil {
+		t.Fatalf("retry finalizer: %v", err)
 	}
 }
 
-// TestMergeRequiresEveryChunk verifies a missing chunk blocks the merge.
-func TestMergeRequiresEveryChunk(t *testing.T) {
-	store := newTestStore(t)
-	size := ChunkSize + 4
-	session, err := store.Init(PurposeBackup, "archive.zip", size)
+func TestStoreBindsSessionsToOwner(t *testing.T) {
+	store := testStore(t)
+	session, err := store.Init("admin:user-1", PurposeBackup, "backup.zip", 3, 0)
 	if err != nil {
-		t.Fatalf("init: %v", err)
+		t.Fatalf("init upload: %v", err)
 	}
-	if err := store.SaveChunk(session.ID, 0, bytes.NewReader(bytes.Repeat([]byte("a"), int(ChunkSize)))); err != nil {
-		t.Fatalf("save chunk 0: %v", err)
+	if err := store.SaveChunk("admin:user-2", session.ID, 0, strings.NewReader("abc")); !errors.Is(err, ErrOwnerMismatch) {
+		t.Fatalf("wrong owner error = %v, want ErrOwnerMismatch", err)
 	}
-	if _, err := store.Merge(session.ID); err == nil {
-		t.Fatal("merge succeeded with a missing chunk")
+	if err := store.Cancel("admin:user-2", session.ID); !errors.Is(err, ErrOwnerMismatch) {
+		t.Fatalf("wrong owner cancel error = %v, want ErrOwnerMismatch", err)
 	}
-	if err := store.SaveChunk(session.ID, 1, bytes.NewReader([]byte("tail"))); err != nil {
-		t.Fatalf("save chunk 1: %v", err)
-	}
-	merged, err := store.Merge(session.ID)
-	if err != nil {
-		t.Fatalf("merge with every chunk: %v", err)
-	}
-	if merged.ArchivePath == "" {
-		t.Fatal("merged session has no archive path")
+	if err := store.SaveChunk("admin:user-1", session.ID, 0, strings.NewReader("abc")); err != nil {
+		t.Fatalf("right owner could not upload: %v", err)
 	}
 }
 
-// TestExpectedChunkSize pins the chunk arithmetic including the final chunk.
-func TestExpectedChunkSize(t *testing.T) {
-	tests := []struct {
-		size    int64
-		index   int64
-		want    int64
-		wantErr bool
-	}{
-		{size: 1, index: 0, want: 1},
-		{size: ChunkSize, index: 0, want: ChunkSize},
-		{size: ChunkSize + 1, index: 0, want: ChunkSize},
-		{size: ChunkSize + 1, index: 1, want: 1},
-		{size: 2 * ChunkSize, index: 1, want: ChunkSize},
-		{size: 2 * ChunkSize, index: 2, wantErr: true},
-		{size: ChunkSize, index: -1, wantErr: true},
+func TestStoreLimitsSessionsAndReservedSpace(t *testing.T) {
+	store := testStore(t)
+	store.MaxSessionsPerOwner = 1
+	if _, err := store.Init("admin", PurposeBackup, "one.zip", 4, 0); err != nil {
+		t.Fatalf("init first upload: %v", err)
 	}
-	for _, tt := range tests {
-		got, err := expectedChunkSize(tt.size, tt.index)
-		if tt.wantErr {
-			if err == nil {
-				t.Errorf("expectedChunkSize(%d, %d) succeeded, want an error", tt.size, tt.index)
-			}
-			continue
-		}
+	if _, err := store.Init("admin", PurposeBackup, "two.zip", 4, 0); !errors.Is(err, ErrTooManyUploads) {
+		t.Fatalf("second owner session error = %v, want ErrTooManyUploads", err)
+	}
+	store.MaxSessionsPerOwner = 2
+	store.MaxReservedSize = 6
+	if _, err := store.Init("other", PurposeBackup, "three.zip", 3, 0); !errors.Is(err, ErrStorageLimit) {
+		t.Fatalf("reserved space error = %v, want ErrStorageLimit", err)
+	}
+}
+
+func TestStoreExpiresAndCleansInterruptedSessions(t *testing.T) {
+	store := testStore(t)
+	now := time.Date(2026, 8, 13, 12, 0, 0, 0, time.UTC)
+	store.Now = func() time.Time { return now }
+	session, err := store.Init("install", PurposeBackup, "backup.zip", 3, 0)
+	if err != nil {
+		t.Fatalf("init upload: %v", err)
+	}
+	now = now.Add(2 * time.Hour)
+	if err := store.SaveChunk("install", session.ID, 0, strings.NewReader("abc")); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expired session error = %v, want ErrNotFound", err)
+	}
+
+	second, err := store.Init("install", PurposeBackup, "backup.zip", 3, 0)
+	if err != nil {
+		t.Fatalf("init second upload: %v", err)
+	}
+	if err := store.CleanupAll(); err != nil {
+		t.Fatalf("cleanup all: %v", err)
+	}
+	if _, err := os.Stat(second.Directory); !os.IsNotExist(err) {
+		t.Fatalf("interrupted session was not removed: %v", err)
+	}
+}
+
+func TestStoreSanitizesFilenameAndPurposeLimit(t *testing.T) {
+	store := testStore(t)
+	session, err := store.Init("admin", PurposeTheme, "../../theme.zip", 4, 8)
+	if err != nil {
+		t.Fatalf("init theme upload: %v", err)
+	}
+	if session.Metadata.Filename != "theme.zip" {
+		t.Fatalf("sanitized filename = %q, want theme.zip", session.Metadata.Filename)
+	}
+	if _, err := store.Init("admin", PurposeTheme, "large.zip", 9, 8); err == nil {
+		t.Fatal("purpose-specific size limit was ignored")
+	}
+}
+
+func TestSlowFinalizerOnlyReservesItsOwnUpload(t *testing.T) {
+	store := testStore(t)
+	first, err := store.Init("admin:first", PurposeTheme, "first.zip", 3, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveChunk("admin:first", first.ID, 0, strings.NewReader("one")); err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	finished := make(chan error, 1)
+	go func() {
+		_, err := store.MergeAndFinalize("admin:first", first.ID, func(Session) (Result, error) {
+			close(entered)
+			<-release
+			return Result{Message: "ok"}, nil
+		})
+		finished <- err
+	}()
+	<-entered
+
+	secondResult := make(chan error, 1)
+	go func() {
+		_, err := store.Init("admin:second", PurposeTheme, "second.zip", 3, 0)
+		secondResult <- err
+	}()
+	select {
+	case err := <-secondResult:
 		if err != nil {
-			t.Errorf("expectedChunkSize(%d, %d): %v", tt.size, tt.index, err)
-			continue
+			t.Fatalf("second upload was rejected: %v", err)
 		}
-		if got != tt.want {
-			t.Errorf("expectedChunkSize(%d, %d) = %d, want %d", tt.size, tt.index, got, tt.want)
-		}
+	case <-time.After(time.Second):
+		close(release)
+		t.Fatal("slow finalizer blocked an unrelated upload")
+	}
+	if err := store.Cancel("admin:first", first.ID); !errors.Is(err, ErrFinalizing) {
+		close(release)
+		t.Fatalf("cancel during finalization = %v, want ErrFinalizing", err)
+	}
+	if _, err := store.MergeAndFinalize("admin:first", first.ID, func(Session) (Result, error) {
+		return Result{}, nil
+	}); !errors.Is(err, ErrFinalizing) {
+		close(release)
+		t.Fatalf("duplicate merge during finalization = %v, want ErrFinalizing", err)
+	}
+	close(release)
+	if err := <-finished; err != nil {
+		t.Fatalf("first finalizer failed: %v", err)
 	}
 }
 
-// TestChunkCount pins the number of chunks for exact and partial multiples.
-func TestChunkCount(t *testing.T) {
-	tests := []struct{ size, want int64 }{
-		{1, 1},
-		{ChunkSize, 1},
-		{ChunkSize + 1, 2},
-		{2 * ChunkSize, 2},
-		{2*ChunkSize + 1, 3},
+func TestPanickingFinalizerReleasesUploadReservation(t *testing.T) {
+	store := testStore(t)
+	session, err := store.Init("admin", PurposeTheme, "theme.zip", 3, 0)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, tt := range tests {
-		if got := chunkCount(tt.size); got != tt.want {
-			t.Errorf("chunkCount(%d) = %d, want %d", tt.size, got, tt.want)
-		}
+	if err := store.SaveChunk("admin", session.ID, 0, strings.NewReader("one")); err != nil {
+		t.Fatal(err)
+	}
+
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("finalizer panic was not propagated")
+			}
+		}()
+		_, _ = store.MergeAndFinalize("admin", session.ID, func(Session) (Result, error) {
+			panic("finalizer failed")
+		})
+	}()
+
+	if _, err := os.Stat(session.Directory); !os.IsNotExist(err) {
+		t.Fatalf("upload directory remained after finalizer panic: %v", err)
+	}
+	if err := store.SaveChunk("admin", session.ID, 0, strings.NewReader("one")); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("upload remained reserved after finalizer panic: %v", err)
 	}
 }

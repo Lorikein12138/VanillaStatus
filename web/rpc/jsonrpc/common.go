@@ -5,31 +5,42 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 	"time"
 
-	"github.com/komari-monitor/komari/database/clients"
-	"github.com/komari-monitor/komari/database/models"
-	"github.com/komari-monitor/komari/internal/metricstore"
-	"github.com/komari-monitor/komari/internal/visibility"
-	"github.com/komari-monitor/komari/pkg/rpc"
-	v2 "github.com/komari-monitor/komari/protocol/v2"
-	"github.com/komari-monitor/komari/utils"
-	agent_runtime "github.com/komari-monitor/komari/web/agent"
+	"github.com/nuomiiiii/lite/database"
+	"github.com/nuomiiiii/lite/database/billing"
+	"github.com/nuomiiiii/lite/database/clients"
+	"github.com/nuomiiiii/lite/database/dbcore"
+	"github.com/nuomiiiii/lite/database/metricstore"
+	"github.com/nuomiiiii/lite/database/models"
+	"github.com/nuomiiiii/lite/database/tasks"
+	"github.com/nuomiiiii/lite/database/trafficledger"
+	"github.com/nuomiiiii/lite/pkg/config"
+	"github.com/nuomiiiii/lite/pkg/rpc"
+	"github.com/nuomiiiii/lite/pkg/selfupdate"
+	v2 "github.com/nuomiiiii/lite/protocol/v2"
+	"github.com/nuomiiiii/lite/utils"
+	agent_runtime "github.com/nuomiiiii/lite/web/agent"
 
 	cache "github.com/patrickmn/go-cache"
+	"golang.org/x/sync/singleflight"
 )
 
 // pingstats:<uuid>
-var pingStatsCache = cache.New(1*time.Minute, 2*time.Minute)
+var (
+	pingStatsCache  = cache.New(1*time.Minute, 2*time.Minute)
+	pingStatsFlight singleflight.Group
+)
 
 type pingStat struct {
 	Name   string  `json:"name"`
-	Latest int     `json:"latest"`
-	Avg    int     `json:"avg"`
+	Latest float64 `json:"latest"`
+	Avg    float64 `json:"avg"`
 	Tail   float64 `json:"tail"` // (P99-P50)/P50
 	Loss   float64 `json:"loss"` // 丢包率 %
-	Min    int     `json:"min"`
-	Max    int     `json:"max"`
+	Min    float64 `json:"min"`
+	Max    float64 `json:"max"`
 }
 
 // getPingStatsForNode 计算并缓存节点最近 1 小时 ping 统计
@@ -37,42 +48,51 @@ func getPingStatsForNode(uuid string, pingTasks []models.PingTask) map[string]pi
 	if uuid == "" {
 		return map[string]pingStat{}
 	}
-	key := fmt.Sprintf("pingstats:%s", uuid)
-	if v, ok := pingStatsCache.Get(key); ok {
-		if m, ok2 := v.(map[string]pingStat); ok2 {
-			return m
-		}
-	}
-	assigned := assignedPingTasks(uuid, pingTasks)
-	if len(assigned) == 0 {
-		empty := map[string]pingStat{}
-		pingStatsCache.Set(key, empty, cache.DefaultExpiration)
-		return empty
-	}
-	end := time.Now().UTC()
-	start := end.Add(-1 * time.Hour)
-	recs, err := metricstore.GetPingRecords(context.Background(), uuid, -1, start, end)
-	if err != nil || len(recs) == 0 {
-		empty := map[string]pingStat{}
-		pingStatsCache.Set(key, empty, cache.DefaultExpiration)
-		return empty
-	}
-	result := summarizeNodePingStats(assigned, recs)
-	pingStatsCache.Set(key, result, cache.DefaultExpiration)
-	return result
-}
-
-func assignedPingTasks(uuid string, pingTasks []models.PingTask) []models.PingTask {
+	// 筛选属于该节点的任务
 	assigned := make([]models.PingTask, 0, 4)
 	for _, t := range pingTasks {
 		if t.AppliesToClient(uuid) {
 			assigned = append(assigned, t)
 		}
 	}
-	return assigned
+	assignmentIDs := make([]string, 0, len(assigned))
+	for _, task := range assigned {
+		assignmentIDs = append(assignmentIDs, fmt.Sprint(task.Id))
+	}
+	key := fmt.Sprintf("pingstats:%s:%s", uuid, strings.Join(assignmentIDs, ","))
+	if v, ok := pingStatsCache.Get(key); ok {
+		if m, ok2 := v.(map[string]pingStat); ok2 {
+			return m
+		}
+	}
+	if len(assigned) == 0 {
+		empty := map[string]pingStat{}
+		pingStatsCache.Set(key, empty, cache.DefaultExpiration)
+		return empty
+	}
+	val, _, _ := pingStatsFlight.Do(key, func() (any, error) {
+		if v, ok := pingStatsCache.Get(key); ok {
+			if m, ok2 := v.(map[string]pingStat); ok2 {
+				return m, nil
+			}
+		}
+		return loadLatestPingStats(uuid, assigned, key), nil
+	})
+	if m, ok := val.(map[string]pingStat); ok {
+		return m
+	}
+	return map[string]pingStat{}
 }
 
-func summarizeNodePingStats(assigned []models.PingTask, recs []models.PingRecord) map[string]pingStat {
+func loadLatestPingStats(uuid string, assigned []models.PingTask, key string) map[string]pingStat {
+	end := time.Now().UTC()
+	start := end.Add(-1 * time.Hour)
+	recs, err := tasks.GetPingRecords(uuid, -1, start, end)
+	if err != nil || len(recs) == 0 {
+		empty := map[string]pingStat{}
+		pingStatsCache.Set(key, empty, cache.DefaultExpiration)
+		return empty
+	}
 	grouped := make(map[uint][]models.PingRecord)
 	for _, r := range recs {
 		for _, t := range assigned {
@@ -88,15 +108,15 @@ func summarizeNodePingStats(assigned []models.PingTask, recs []models.PingRecord
 		if len(records) == 0 {
 			continue
 		}
-		latest := -1
+		latest := -1.0
 		var latestTs time.Time
-		values := make([]int, 0, len(records))
-		sum := 0
+		values := make([]float64, 0, len(records))
+		sum := 0.0
 		valid := 0
 		total := 0
 		lossCount := 0
-		minLat := 0
-		maxLat := 0
+		minLat := 0.0
+		maxLat := 0.0
 		for _, r := range records {
 			total++
 			if r.Value < 0 { // 丢包
@@ -106,7 +126,7 @@ func summarizeNodePingStats(assigned []models.PingTask, recs []models.PingRecord
 			values = append(values, r.Value)
 			sum += r.Value
 			valid++
-			if valid == 1 || r.Value < minLat {
+			if minLat == 0 || r.Value < minLat {
 				minLat = r.Value
 			}
 			if r.Value > maxLat {
@@ -118,14 +138,14 @@ func summarizeNodePingStats(assigned []models.PingTask, recs []models.PingRecord
 				latest = r.Value
 			}
 		}
-		avg := 0
+		avg := 0.0
 		if valid > 0 {
-			avg = sum / valid
+			avg = metricstore.RoundLatencyMS(sum / float64(valid))
 		}
-		p50, p99 := 0, 0
+		p50, p99 := 0.0, 0.0
 		if len(values) > 0 {
-			sort.Ints(values)
-			percentile := func(vals []int, pct float64) int {
+			sort.Float64s(values)
+			percentile := func(vals []float64, pct float64) float64 {
 				if len(vals) == 0 {
 					return 0
 				}
@@ -142,15 +162,14 @@ func summarizeNodePingStats(assigned []models.PingTask, recs []models.PingRecord
 					return vals[lo]
 				}
 				frac := pos - float64(lo)
-				v := float64(vals[lo]) + (float64(vals[hi])-float64(vals[lo]))*frac
-				return int(math.Round(v))
+				return metricstore.RoundLatencyMS(vals[lo] + (vals[hi]-vals[lo])*frac)
 			}
-			p50 = percentile(values, 0.50)
-			p99 = percentile(values, 0.99)
+			p50 = metricstore.RoundLatencyMS(percentile(values, 0.50))
+			p99 = metricstore.RoundLatencyMS(percentile(values, 0.99))
 		}
 		tail := 0.0
 		if p50 > 0 && p99 >= p50 {
-			tail = float64(p99-p50) / float64(p50)
+			tail = (p99 - p50) / p50
 		}
 		lossRate := 0.0
 		if total > 0 {
@@ -158,14 +177,15 @@ func summarizeNodePingStats(assigned []models.PingTask, recs []models.PingRecord
 		}
 		result[fmt.Sprintf("%d", t.Id)] = pingStat{
 			Name:   t.Name,
-			Latest: latest,
+			Latest: metricstore.RoundLatencyMS(latest),
 			Avg:    avg,
 			Tail:   tail,
 			Loss:   lossRate,
-			Min:    minLat,
-			Max:    maxLat,
+			Min:    metricstore.RoundLatencyMS(minLat),
+			Max:    metricstore.RoundLatencyMS(maxLat),
 		}
 	}
+	pingStatsCache.Set(key, result, cache.DefaultExpiration)
 	return result
 }
 
@@ -225,44 +245,32 @@ func getNodes(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcEr
 		UUID string `json:"uuid"`
 	}
 	req.BindParams(&params)
-	view, rpcErr := monitoringView(ctx)
-	if rpcErr != nil {
-		return nil, rpcErr
-	}
 	cinfo, err := clients.GetAllClientBasicInfo()
 	if err != nil {
-		return nil, rpc.MakeError(rpc.InternalError, "Failed to get client info", nil)
+		return nil, rpc.MakeError(rpc.InternalError, "Failed to get client info", err.Error())
 	}
-	if !view.Admin {
-		nodes := make(map[string]visibility.Object)
-		for _, node := range cinfo {
-			if !node.Hidden && view.includes(node.UUID) {
-				nodes[node.UUID] = view.Node(node, true)
-			}
-		}
-		if params.UUID != "" {
-			if node, ok := nodes[params.UUID]; ok {
-				return node, nil
-			}
-			return nil, rpc.MakeError(rpc.InvalidParams, "Node not found", params.UUID)
-		}
-		return nodes, nil
+	isAdmin := isLoginFromCtx(ctx)
+	sendIPAddrToGuest, _ := config.GetAs[bool](config.SendIpAddrToGuestKey)
+	nodes := presentThemeNodes(cinfo, isAdmin, sendIPAddrToGuest)
+	if remaining, err := billing.RemainingByClient(ctx, dbcore.GetDBInstance(), time.Now().UTC()); err == nil {
+		applyThemeRemainingValues(nodes, remaining)
 	}
 	if params.UUID != "" {
-		for _, node := range cinfo {
-			if node.UUID == params.UUID {
-				return node, nil
-			}
+		node, ok := themeNodeByUUID(nodes, params.UUID)
+		if !ok {
+			return nil, rpc.MakeError(rpc.InvalidParams, "Node not found", params.UUID)
 		}
-		return nil, rpc.MakeError(rpc.InvalidParams, "Node not found", params.UUID)
+		return node, nil
 	}
+	return themeNodeMap(nodes), nil
+}
 
-	// 返回以 uuid 为键的字典（每个 value 自身也包含 uuid 字段）
-	nodeMap := make(map[string]models.Client, len(cinfo))
-	for _, node := range cinfo {
-		nodeMap[node.UUID] = node
+func getPublicInfo(_ context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+	info, err := database.GetPublicInfo()
+	if err != nil {
+		return nil, rpc.MakeError(rpc.InternalError, "Failed to get public info", err.Error())
 	}
-	return nodeMap, nil
+	return info, nil
 }
 
 func gpuUsageFromReport(rep *v2.Report) float32 {
@@ -272,40 +280,67 @@ func gpuUsageFromReport(rep *v2.Report) float32 {
 	return float32(rep.GPU.AverageUsage)
 }
 
-func getPublicInfo(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
-	return publicGetPublicSettings(ctx, req)
-}
-
 func getNodesLatestStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 	var params struct {
-		UUID  string   `json:"uuid"`
-		UUIDs []string `json:"uuids"`
+		UUID       string   `json:"uuid"`
+		UUIDs      []string `json:"uuids"`
+		Compact    bool     `json:"compact"`
+		OnlineOnly bool     `json:"online_only"`
 	}
 	req.BindParams(&params)
 
-	view, rpcErr := monitoringView(ctx)
-	if rpcErr != nil {
-		return nil, rpcErr
-	}
-	if !view.HasLoad() && !view.AllowsAny("online", "uptime", "latency", "loss") {
-		if params.UUID == "" {
-			return map[string]visibility.Object{}, nil
-		}
-		if !view.includes(params.UUID) {
-			return nil, rpc.MakeError(rpc.InvalidParams, "Node not found", params.UUID)
-		}
-		return visibility.Object{"client": params.UUID}, nil
-	}
-	latest := agent_runtime.GetLatestReport()
 	onlineUUIDs := agent_runtime.GetAllOnlineUUIDs()
+	if params.OnlineOnly {
+		if !isLoginFromCtx(ctx) {
+			cinfo, err := clients.GetAllClientBasicInfo()
+			if err != nil {
+				return nil, rpc.MakeError(rpc.InternalError, "Failed to get client info", err.Error())
+			}
+			hidden := make(map[string]bool, len(cinfo))
+			for _, c := range cinfo {
+				if c.Hidden {
+					hidden[c.UUID] = true
+				}
+			}
+			filtered := make([]string, 0, len(onlineUUIDs))
+			for _, id := range onlineUUIDs {
+				if !hidden[id] {
+					filtered = append(filtered, id)
+				}
+			}
+			onlineUUIDs = filtered
+		}
+		if onlineUUIDs == nil {
+			onlineUUIDs = []string{}
+		}
+		return map[string]any{"online": onlineUUIDs}, nil
+	}
+
+	latest := agent_runtime.GetLatestReport() // map[string]*v2.Report (copy)
+	// The compact admin view also shows billing-cycle usage. This helper is
+	// cached for 15 seconds, so the 5-second status poll does not rescan SQLite.
+	calibrated, _ := trafficledger.CurrentCalibratedCycleUsages(ctx, dbcore.GetDBInstance(), time.Now().UTC())
 	onlineSet := make(map[string]bool, len(onlineUUIDs))
 	for _, uuid := range onlineUUIDs {
 		onlineSet[uuid] = true
 	}
 
-	for uuid := range latest {
-		if !view.includes(uuid) {
-			delete(latest, uuid)
+	// Hidden 过滤
+	if !isLoginFromCtx(ctx) {
+		cinfo, err := clients.GetAllClientBasicInfo()
+		if err != nil {
+			return nil, rpc.MakeError(rpc.InternalError, "Failed to get client info", err.Error())
+		}
+		hidden := make(map[string]bool, len(cinfo))
+		for _, c := range cinfo {
+			if c.Hidden {
+				hidden[c.UUID] = true
+			}
+		}
+		for uuid := range latest {
+			if hidden[uuid] {
+				delete(latest, uuid)
+			}
 		}
 	}
 
@@ -346,59 +381,25 @@ func getNodesLatestStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 		Ping            map[string]pingStat `json:"ping"`
 	}
 
-	respMap := make(map[string]any, len(latest))
+	respMap := make(map[string]recordLike, len(latest))
 
-	// 预取所有 ping 任务
-	pingTasks, _ := view.pingTasks()
-	pingEnd := time.Now().UTC()
+	// 精简模式跳过 Ping 汇总；本周期流量使用已有的 15 秒校准缓存。
+	var pingTasks []models.PingTask
+	if !params.Compact {
+		pingTasks, _ = tasks.GetAllPingTasks()
+	}
 
 	appendOne := func(uuid string, rep *v2.Report) {
 		if rep == nil {
 			return
 		}
 		var stats map[string]pingStat
-		if view.Allows("loss") {
+		if !params.Compact {
 			stats = getPingStatsForNode(uuid, pingTasks)
-		} else if view.Allows("latency") {
-			stats = view.latestLatencyStats(ctx, uuid, pingTasks, pingEnd)
 		}
-		if !view.Admin {
-			item := view.Record(models.Record{
-				Client: uuid, Time: rep.UpdatedAt, Cpu: float32(rep.CPU.Usage), Gpu: gpuUsageFromReport(rep),
-				Ram: rep.Ram.Used, RamTotal: rep.Ram.Total, Swap: rep.Swap.Used, SwapTotal: rep.Swap.Total,
-				Load: float32(rep.Load.Load1), Disk: rep.Disk.Used, DiskTotal: rep.Disk.Total,
-				NetIn: rep.Network.Down, NetOut: rep.Network.Up, NetTotalUp: rep.Network.TotalUp, NetTotalDown: rep.Network.TotalDown,
-				Process: rep.Process, Connections: rep.Connections.TCP + rep.Connections.UDP, ConnectionsUdp: rep.Connections.UDP,
-			}, "", false)
-			delete(item, "traffic_up")
-			delete(item, "traffic_down")
-			if !view.Allows("online") {
-				delete(item, "time")
-			} else {
-				item["online"] = onlineSet[uuid]
-			}
-			if view.Allows("uptime") {
-				item["uptime"] = rep.Uptime
-			}
-			if view.Allows("load") {
-				item["load5"], item["load15"] = rep.Load.Load5, rep.Load.Load15
-			}
-			if rep.GPU != nil {
-				if view.Allows("hardware") {
-					item["gpu_count"] = rep.GPU.Count
-				}
-				if view.Allows("gpu") {
-					item["gpu_average_usage"] = rep.GPU.AverageUsage
-				}
-				if view.AllowsAny("gpu", "temperature", "hardware") {
-					item["gpu_detailed_info"] = view.GPUDevices(rep.GPU.DetailedInfo)
-				}
-			}
-			if view.AllowsAny("latency", "loss") {
-				item["ping"] = view.projectLatestPing(uuid, pingTasks, stats)
-			}
-			respMap[uuid] = item
-			return
+		totalUp, totalDown := rep.Network.TotalUp, rep.Network.TotalDown
+		if usage, ok := calibrated[uuid]; ok {
+			totalUp, totalDown = usage.Up, usage.Down
 		}
 		rl := recordLike{
 			Client:         uuid,
@@ -417,8 +418,8 @@ func getNodesLatestStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 			DiskTotal:      rep.Disk.Total,
 			NetIn:          rep.Network.Down,
 			NetOut:         rep.Network.Up,
-			NetTotalUp:     rep.Network.TotalUp,
-			NetTotalDown:   rep.Network.TotalDown,
+			NetTotalUp:     totalUp,
+			NetTotalDown:   totalDown,
 			Process:        rep.Process,
 			Connections:    rep.Connections.TCP + rep.Connections.UDP,
 			ConnectionsUdp: rep.Connections.UDP,
@@ -460,14 +461,22 @@ func getNodesLatestStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 func getMe(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 	var resp struct {
 		TwoFAEnabled bool   `json:"2fa_enabled"`
+		HasPassword  bool   `json:"has_password"`
 		LoggedIn     bool   `json:"logged_in"`
 		SSOId        string `json:"sso_id"`
 		SSOType      string `json:"sso_type"`
 		Username     string `json:"username"`
 		UUID         string `json:"uuid"`
+		Language     string `json:"language"`
+		Color        string `json:"color"`
+		AvatarURL    string `json:"avatar_url,omitempty"`
 	}
 
 	meta := rpc.MetaFromContext(ctx)
+	if meta == nil || meta.Principal == nil {
+		resp.LoggedIn = false
+		return resp, nil
+	}
 
 	switch meta.Principal.Type {
 	case rpc.PrincipalUser, rpc.PrincipalAPIKey:
@@ -477,11 +486,15 @@ func getMe(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) 
 			return resp, nil
 		}
 		resp.TwoFAEnabled = meta.User.TwoFactor != ""
+		resp.HasPassword = meta.User.Passwd != ""
 		resp.LoggedIn = true
 		resp.SSOId = meta.User.SSOID
 		resp.SSOType = meta.User.SSOType
 		resp.Username = meta.User.Username
 		resp.UUID = meta.User.UUID
+		resp.Language = meta.User.Language
+		resp.Color = meta.User.Color
+		resp.AvatarURL = accountAvatarURL(meta.User.AvatarVersion)
 		return resp, nil
 	case rpc.PrincipalAnonymous:
 		resp.LoggedIn = false
@@ -505,11 +518,13 @@ func getMe(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) 
 
 func getVersion(_ context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 	return struct {
-		Version string `json:"version"`
-		Hash    string `json:"hash"`
+		Version    string `json:"version"`
+		Hash       string `json:"hash"`
+		Deployment string `json:"deployment"`
 	}{
-		Version: utils.CurrentVersion,
-		Hash:    utils.VersionHash,
+		Version:    utils.CurrentVersion,
+		Hash:       utils.VersionHash,
+		Deployment: selfupdate.DeploymentType(),
 	}, nil
 }
 
@@ -521,32 +536,31 @@ func getNodeRecentStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rp
 	if params.UUID == "" {
 		return nil, rpc.MakeError(rpc.InvalidParams, "UUID is required", params)
 	}
-	view, rpcErr := monitoringView(ctx)
-	if rpcErr != nil {
-		return nil, rpcErr
-	}
-	if !view.includes(params.UUID) {
-		return nil, rpc.MakeError(rpc.InvalidParams, "UUID is required", params)
+	isLogin := isLoginFromCtx(ctx)
+
+	// 仅在未登录时需要 Hidden 信息做过滤
+	hiddenMap := map[string]bool{}
+	if !isLogin {
+		var hiddenClients []models.Client
+		db := dbcore.GetDBInstance()
+		_ = db.Select("uuid").Where("hidden = ?", true).Find(&hiddenClients).Error
+		for _, cli := range hiddenClients {
+			hiddenMap[cli.UUID] = true
+		}
+
+		if hiddenMap[params.UUID] {
+			return nil, rpc.MakeError(rpc.InvalidParams, "UUID is required", params) //防止未登录用户获取隐藏客户端数据
+		}
 	}
 
 	reports := agent_runtime.GetRecentReports(params.UUID)
-	if !view.Admin {
-		out := []visibility.Object{}
-		if view.HasLoad() {
-			for _, report := range reports {
-				item := view.Record(models.Record{
-					Client: params.UUID, Time: report.UpdatedAt, Cpu: float32(report.CPU.Usage), Gpu: gpuUsageFromReport(&report),
-					Ram: report.Ram.Used, RamTotal: report.Ram.Total, Swap: report.Swap.Used, SwapTotal: report.Swap.Total,
-					Load: float32(report.Load.Load1), Disk: report.Disk.Used, DiskTotal: report.Disk.Total,
-					NetIn: report.Network.Down, NetOut: report.Network.Up, NetTotalUp: report.Network.TotalUp, NetTotalDown: report.Network.TotalDown,
-					Process: report.Process, Connections: report.Connections.TCP + report.Connections.UDP, ConnectionsUdp: report.Connections.UDP,
-				}, "", false)
-				delete(item, "traffic_up")
-				delete(item, "traffic_down")
-				out = append(out, item)
-			}
+	if usage, ok := calibratedUsageForClient(ctx, params.UUID); ok && len(reports) > 0 {
+		newestUp := reports[len(reports)-1].Network.TotalUp
+		newestDown := reports[len(reports)-1].Network.TotalDown
+		for index := range reports {
+			reports[index].Network.TotalUp = trafficledger.ShiftCumulativeCounter(reports[index].Network.TotalUp, newestUp, usage.Up)
+			reports[index].Network.TotalDown = trafficledger.ShiftCumulativeCounter(reports[index].Network.TotalDown, newestDown, usage.Down)
 		}
-		return visibility.Object{"count": len(out), "records": out}, nil
 	}
 
 	// 扁平化为 { count, records: [] }
@@ -611,4 +625,13 @@ func getNodeRecentStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rp
 	}
 	resp.Count = len(resp.Records)
 	return resp, nil
+}
+
+func calibratedUsageForClient(ctx context.Context, uuid string) (trafficledger.Usage, bool) {
+	values, err := trafficledger.CurrentCalibratedCycleUsages(ctx, dbcore.GetDBInstance(), time.Now().UTC())
+	if err != nil {
+		return trafficledger.Usage{}, false
+	}
+	usage, ok := values[uuid]
+	return usage, ok
 }

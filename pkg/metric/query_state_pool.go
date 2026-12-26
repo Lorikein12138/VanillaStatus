@@ -1,93 +1,107 @@
 package metric
 
-import "math"
+import "context"
 
-// Pool blocks instead of individual buckets: large queries acquire once per
-// block, and scalar summaries share the allocation with their owner.
 const (
 	queryStateBlockSize    = 64
 	queryStateCachedBlocks = 64
-	queryStateMaxCentroids = 256
 )
 
-type queryStateSlot struct {
-	state  rollupAggregateState
-	bucket queryRollupSummary
+type queryArenaContextKey struct{}
+
+type queryBucketSlot struct {
+	bucket rollupBucket
 	digest *TDigest
 }
 
-type queryStateBlock struct {
-	slots [queryStateBlockSize]queryStateSlot
+type queryBucketBlock struct {
+	slots [queryStateBlockSize]queryBucketSlot
 	used  int
-	next  *queryStateBlock
+	next  *queryBucketBlock
 }
 
-// A bounded cache avoids retaining the high-water mark of a fleet query.
-// At most 4096 slots are cached; in-flight query storage is not limited.
-var queryStateBlocks = make(chan *queryStateBlock, queryStateCachedBlocks)
+var queryBucketBlocks = make(chan *queryBucketBlock, queryStateCachedBlocks)
 
-// queryStateArena belongs to one SeriesBatch invocation, never to Store. No
-// returned AggregatePoint refers to its mutable storage (tags are only borrowed).
-// Both cached block count and per-slot buffers are bounded. Overflow blocks
-// become garbage; only in-flight query storage grows with result cardinality.
-type queryStateArena struct {
-	head *queryStateBlock
+// queryBucketArena owns the rollupBucket objects for one historical query.
+// AggregatePoint output must not retain pointers into this arena.
+type queryBucketArena struct {
+	head *queryBucketBlock
 }
 
-func (a *queryStateArena) acquire(compression float64, summary, digest bool) *rollupAggregateState {
+func withQueryBucketArena(ctx context.Context) (context.Context, func()) {
+	if queryArenaFrom(ctx) != nil {
+		return ctx, func() {}
+	}
+	arena := &queryBucketArena{}
+	return context.WithValue(ctx, queryArenaContextKey{}, arena), arena.release
+}
+
+func queryArenaFrom(ctx context.Context) *queryBucketArena {
+	arena, _ := ctx.Value(queryArenaContextKey{}).(*queryBucketArena)
+	return arena
+}
+
+func newQueryRollupBucket(ctx context.Context, compression float64, needDigest bool) *rollupBucket {
+	if arena := queryArenaFrom(ctx); arena != nil {
+		return arena.bucket(compression, needDigest)
+	}
+	return newRollupBucketWithDigest(compression, needDigest)
+}
+
+func newQueryRollupBucketFrom(arena *queryBucketArena, compression float64, needDigest bool) *rollupBucket {
+	if arena != nil {
+		return arena.bucket(compression, needDigest)
+	}
+	return newRollupBucketWithDigest(compression, needDigest)
+}
+
+func (a *queryBucketArena) bucket(compression float64, needDigest bool) *rollupBucket {
 	block := a.head
 	if block == nil || block.used == len(block.slots) {
 		select {
-		case block = <-queryStateBlocks:
+		case block = <-queryBucketBlocks:
 		default:
-			block = new(queryStateBlock)
+			block = new(queryBucketBlock)
 		}
 		block.next = a.head
 		a.head = block
 	}
 	slot := &block.slots[block.used]
 	block.used++
-	if summary {
-		slot.state.summary = &slot.bucket
-		if digest {
-			if compression <= 1 {
-				compression = defaultTDigestCompression
-			}
-			if slot.digest == nil {
-				slot.digest = new(TDigest)
-			}
-			slot.digest.compression = compression
-			slot.digest.min = math.Inf(1)
-			slot.digest.max = math.Inf(-1)
-			slot.digest.processed = true
-			slot.bucket.digest = slot.digest
+	digest := slot.digest
+	slot.bucket = rollupBucket{}
+	if needDigest {
+		if digest == nil {
+			digest = NewTDigest(compression)
+		} else {
+			digest.reset(compression)
 		}
+		slot.digest = digest
+		slot.bucket.digest = digest
 	}
-	return &slot.state
+	return &slot.bucket
 }
 
-func (a *queryStateArena) release() {
-	for block := a.head; block != nil; {
+func (a *queryBucketArena) release() {
+	block := a.head
+	a.head = nil
+	for block != nil {
 		next := block.next
 		for i := 0; i < block.used; i++ {
 			slot := &block.slots[i]
-			if slot.digest != nil {
-				centroids := slot.digest.centroids
-				if cap(centroids) > queryStateMaxCentroids {
-					centroids = nil
-				}
-				*slot.digest = TDigest{centroids: centroids[:0]}
+			digest := slot.digest
+			slot.bucket = rollupBucket{}
+			slot.digest = digest
+			if digest != nil {
+				digest.reset(defaultTDigestCompression)
 			}
-			// Drop borrowed tags and all bucket metadata before publishing to the pool.
-			slot.state = rollupAggregateState{}
-			slot.bucket = queryRollupSummary{}
 		}
-		block.used, block.next = 0, nil
+		block.used = 0
+		block.next = nil
 		select {
-		case queryStateBlocks <- block:
-		default: // Full: do not retain an oversized/concurrent query high-water mark.
+		case queryBucketBlocks <- block:
+		default:
 		}
 		block = next
 	}
-	a.head = nil
 }

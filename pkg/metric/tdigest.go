@@ -1,11 +1,12 @@
 package metric
 
 import (
-	"cmp"
+	"bytes"
+	"compress/flate"
 	"encoding/binary"
 	"errors"
 	"math"
-	"slices"
+	"sort"
 )
 
 // TDigest is a mergeable sketch for estimating arbitrary quantiles of a stream
@@ -78,7 +79,7 @@ const (
 	// defaultTDigestCompression is used when a caller supplies no useful value.
 	//
 	// defaultTDigestCompression 在调用方未提供有效值时使用。
-	defaultTDigestCompression = 30.0
+	defaultTDigestCompression = 100.0
 	// tdigestMagic0 is the first magic byte in the binary format.
 	//
 	// tdigestMagic0 是二进制格式的第一个 magic 字节。
@@ -87,6 +88,10 @@ const (
 	//
 	// tdigestMagic1 是二进制格式的第二个 magic 字节。
 	tdigestMagic1 = 'D'
+	// tdigestCompressedMagic1 identifies a losslessly DEFLATE-compressed V1
+	// digest. The compressed payload is the complete legacy TD blob, so decoding
+	// preserves every floating-point bit and remains backward compatible.
+	tdigestCompressedMagic1 = 'Z'
 	// tdigestVersion is the current binary encoding version.
 	//
 	// tdigestVersion 是当前二进制编码版本。
@@ -94,32 +99,32 @@ const (
 )
 
 // NewTDigest returns an empty digest. compression trades size for accuracy;
-// higher keeps more centroids. Values <= 1 fall back to the default (30),
+// higher keeps more centroids. Values <= 1 fall back to the default (100),
 // which keeps each digest to a few KB while holding tail error to well under
 // 1% for typical distributions.
 //
 // NewTDigest 返回一个空 digest。compression 在大小和精度之间取舍；值越高会保留
-// 更多质心。小于等于 1 的值会回退到默认值（30），这通常能把每个 digest 控制在
+// 更多质心。小于等于 1 的值会回退到默认值（100），这通常能把每个 digest 控制在
 // 几 KB，同时让典型分布的尾部误差远低于 1%。
 func NewTDigest(compression float64) *TDigest {
+	digest := &TDigest{}
+	digest.reset(compression)
+	return digest
+}
+
+func (t *TDigest) reset(compression float64) {
+	if t == nil {
+		return
+	}
 	if compression <= 1 {
 		compression = defaultTDigestCompression
 	}
-	return &TDigest{
-		compression: compression,
-		min:         math.Inf(1),
-		max:         math.Inf(-1),
-		processed:   true,
-	}
-}
-
-func (t *TDigest) clone() *TDigest {
-	if t == nil {
-		return nil
-	}
-	cloned := *t
-	cloned.centroids = append([]centroid(nil), t.centroids...)
-	return &cloned
+	t.compression = compression
+	t.centroids = t.centroids[:0]
+	t.count = 0
+	t.min = math.Inf(1)
+	t.max = math.Inf(-1)
+	t.processed = true
 }
 
 // Add folds a single observation with weight w (w must be > 0) into the digest.
@@ -140,13 +145,9 @@ func (t *TDigest) Add(x, w float64) {
 	t.processed = false
 	// Bound the unprocessed buffer so a long stream cannot grow memory without
 	// limit; process() collapses it back to ~compression centroids.
-	if len(t.centroids) > t.processThreshold() {
+	if len(t.centroids) > int(8*t.compression)+16 {
 		t.process()
 	}
-}
-
-func (t *TDigest) processThreshold() int {
-	return int(8*t.compression) + 16
 }
 
 // Merge folds every centroid of other into t. This is the operation rollup
@@ -159,7 +160,10 @@ func (t *TDigest) Merge(other *TDigest) {
 	if other == nil || other.count == 0 {
 		return
 	}
-	t.centroids = append(t.centroids, other.centroids...)
+	other.process()
+	for _, c := range other.centroids {
+		t.centroids = append(t.centroids, c)
+	}
 	t.count += other.count
 	if other.min < t.min {
 		t.min = other.min
@@ -168,9 +172,7 @@ func (t *TDigest) Merge(other *TDigest) {
 		t.max = other.max
 	}
 	t.processed = false
-	if len(t.centroids) > t.processThreshold() {
-		t.process()
-	}
+	t.process()
 }
 
 // Count returns the total weight observed.
@@ -194,9 +196,11 @@ func (t *TDigest) process() {
 		t.processed = true
 		return
 	}
-	slices.SortFunc(t.centroids, func(a, b centroid) int { return cmp.Compare(a.mean, b.mean) })
+	sort.Slice(t.centroids, func(i, j int) bool {
+		return t.centroids[i].mean < t.centroids[j].mean
+	})
 	total := t.count
-	merged := t.centroids[:0]
+	merged := t.centroids[:0:0] // fresh backing array; don't alias input mid-merge
 	cur := t.centroids[0]
 	weightBefore := 0.0
 	for i := 1; i < len(t.centroids); i++ {
@@ -276,6 +280,13 @@ func (t *TDigest) Quantile(q float64) float64 {
 // magic[2] version[1] compression[8] min[8] max[8] count[8] nCentroids[4]，
 // 后接 nCentroids * (mean[8] weight[8])。
 func (t *TDigest) Encode() []byte {
+	if t == nil {
+		return nil
+	}
+	return compressTDigestBlob(t.encodeRaw())
+}
+
+func (t *TDigest) encodeRaw() []byte {
 	t.process()
 	n := len(t.centroids)
 	buf := make([]byte, 0, 3+8*4+4+n*16)
@@ -297,6 +308,33 @@ func (t *TDigest) Encode() []byte {
 		putF(c.weight)
 	}
 	return buf
+}
+
+func compressTDigestBlob(raw []byte) []byte {
+	if len(raw) < 96 || (len(raw) >= 3 && raw[0] == tdigestMagic0 && raw[1] == tdigestCompressedMagic1) {
+		return raw
+	}
+	var payload bytes.Buffer
+	writer, err := acquireFlateWriter(&payload, flate.BestSpeed)
+	if err != nil {
+		return raw
+	}
+	if _, err := writer.Write(raw); err != nil {
+		_ = writer.Close()
+		releaseFlateWriter(flate.BestSpeed, writer)
+		return raw
+	}
+	if err := writer.Close(); err != nil {
+		releaseFlateWriter(flate.BestSpeed, writer)
+		return raw
+	}
+	releaseFlateWriter(flate.BestSpeed, writer)
+	if payload.Len()+3 >= len(raw) {
+		return raw
+	}
+	out := make([]byte, 0, payload.Len()+3)
+	out = append(out, tdigestMagic0, tdigestCompressedMagic1, tdigestVersion)
+	return append(out, payload.Bytes()...)
 }
 
 // DecodeTDigest reconstructs a digest produced by Encode. A nil/empty blob

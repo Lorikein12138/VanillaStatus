@@ -3,22 +3,52 @@ package clients
 import (
 	"fmt"
 	"math"
+	"time"
 
-	"github.com/komari-monitor/komari/database/dbcore"
-	"github.com/komari-monitor/komari/database/models"
-	v2 "github.com/komari-monitor/komari/protocol/v2"
+	"github.com/nuomiiiii/lite/database/dbcore"
+	"github.com/nuomiiiii/lite/database/models"
+	v2 "github.com/nuomiiiii/lite/protocol/v2"
+	"gorm.io/gorm"
 )
 
-func GetClientUUIDByToken(token string) (string, error) {
+func GetClientUUIDByToken(token string) (clientUUID string, err error) {
+	return getClientUUIDByToken(dbcore.GetDBInstance(), token, time.Now().UTC())
+}
+
+func getClientUUIDByToken(db *gorm.DB, token string, now time.Time) (clientUUID string, err error) {
+	if token == "" {
+		return "", gorm.ErrRecordNotFound
+	}
+	if cachedUUID, ok := tokenUUIDCache.get(db, token, now); ok {
+		return cachedUUID, nil
+	}
+	gen := tokenUUIDCache.generation(db)
 	var client models.Client
-	if err := dbcore.GetDBInstance().Where("token = ?", token).First(&client).Error; err != nil {
+	err = db.Where(
+		"token = ? OR (previous_token = ? AND previous_token_expires_at > ?)",
+		token, token, now,
+	).First(&client).Error
+	if err != nil {
 		return "", err
+	}
+	if client.Token == token {
+		if client.PreviousToken != "" {
+			if err := db.Model(&models.Client{}).
+				Where("uuid = ? AND token = ?", client.UUID, token).
+				Updates(map[string]interface{}{"previous_token": "", "previous_token_expires_at": nil}).Error; err != nil {
+				return "", err
+			}
+			invalidateClientListCache()
+		} else {
+			tokenUUIDCache.set(db, gen, token, client.UUID, now)
+		}
 	}
 	return client.UUID, nil
 }
 
-// ReportVerify 检查上报数据，防止异常数据导致数据库损坏
+// 检查数据防止异常数据导致数据库损坏
 func ReportVerify(report v2.Report) error {
+	// 防止输入不合理范围
 	if report.CPU.Usage < 0 || report.CPU.Usage > 100 {
 		return fmt.Errorf("CPU.Usage must be between 0 and 100")
 	}
@@ -53,24 +83,28 @@ func ReportVerify(report v2.Report) error {
 	}
 
 	// [int64] 防止数据溢出
+	// Ram 验证
 	if err := checkInt64("Ram.Used", report.Ram.Used); err != nil {
 		return err
 	}
 	if err := checkInt64("Ram.Total", report.Ram.Total); err != nil {
 		return err
 	}
+	// Swap 验证
 	if err := checkInt64("Swap.Used", report.Swap.Used); err != nil {
 		return err
 	}
 	if err := checkInt64("Swap.Total", report.Swap.Total); err != nil {
 		return err
 	}
+	// Disk 验证
 	if err := checkInt64("Disk.Used", report.Disk.Used); err != nil {
 		return err
 	}
 	if err := checkInt64("Disk.Total", report.Disk.Total); err != nil {
 		return err
 	}
+	// Network 验证
 	if err := checkInt64("Network.Up", report.Network.Up); err != nil {
 		return err
 	}
@@ -83,7 +117,7 @@ func ReportVerify(report v2.Report) error {
 	if err := checkInt64("Network.TotalDown", report.Network.TotalDown); err != nil {
 		return err
 	}
-	// 拒绝所有负数 Int
+	// 拒绝所有负数Int
 	if report.Process < 0 {
 		return fmt.Errorf("Process must be non-negative: %d", report.Process)
 	}

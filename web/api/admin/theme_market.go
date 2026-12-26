@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -15,16 +16,15 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/komari-monitor/komari/database/auditlog"
-	"github.com/komari-monitor/komari/database/models"
-	"github.com/komari-monitor/komari/internal/config"
-	"github.com/komari-monitor/komari/web/api"
+	"github.com/nuomiiiii/lite/pkg/config"
+	"github.com/nuomiiiii/lite/pkg/themehttp"
+	"github.com/nuomiiiii/lite/web/api"
 )
 
 const (
 	defaultThemeMarketURL = "https://raw.githubusercontent.com/komari-monitor/theme-market/main/v1.json"
-	marketCatalogMaxSize  = 2 << 20
-	marketPackageMaxSize  = 100 << 20
+	marketCatalogMaxSize  = themehttp.MaxCatalog
+	marketThemeMaxSize    = themehttp.MaxArchive
 	marketCacheTTL        = 10 * time.Minute
 )
 
@@ -76,7 +76,7 @@ var themeMarketCache = struct {
 func defaultThemeMarketSources() []ThemeMarketSource {
 	return []ThemeMarketSource{{
 		ID:      "official",
-		Name:    "Komari Official",
+		Name:    "Official",
 		URL:     defaultThemeMarketURL,
 		Enabled: true,
 	}}
@@ -104,7 +104,7 @@ func normalizeThemeMarketSource(source ThemeMarketSource) (ThemeMarketSource, er
 	return source, nil
 }
 
-func newMarketSourceID() (string, error) {
+func newThemeMarketSourceID() (string, error) {
 	buf := make([]byte, 12)
 	if _, err := rand.Read(buf); err != nil {
 		return "", err
@@ -133,7 +133,7 @@ func CreateThemeMarketSource(c *gin.Context) {
 		api.RespondError(c, http.StatusBadRequest, err.Error())
 		return
 	}
-	source.ID, err = newMarketSourceID()
+	source.ID, err = newThemeMarketSourceID()
 	if err != nil {
 		api.RespondError(c, http.StatusInternalServerError, "Failed to create source ID")
 		return
@@ -313,30 +313,14 @@ func InstallThemeFromMarket(c *gin.Context) {
 		api.RespondError(c, http.StatusBadRequest, "This theme does not provide an installable package")
 		return
 	}
-	data, err := DownloadMarketURL(selected.Download, marketPackageMaxSize)
+	tempPath, sum, err := downloadThemeMarketFile(selected.Download, marketThemeMaxSize)
 	if err != nil {
 		api.RespondError(c, http.StatusBadRequest, "Failed to download theme: "+err.Error())
 		return
 	}
-	digest := sha256.Sum256(data)
-	if !strings.EqualFold(hex.EncodeToString(digest[:]), selected.SHA256) {
-		api.RespondError(c, http.StatusBadRequest, "Theme SHA-256 checksum does not match the market catalog")
-		return
-	}
-	tempFile, err := os.CreateTemp("", "komari-market-theme-*.zip")
-	if err != nil {
-		api.RespondError(c, http.StatusInternalServerError, "Failed to create temporary theme file")
-		return
-	}
-	tempPath := tempFile.Name()
 	defer os.Remove(tempPath)
-	if _, err := tempFile.Write(data); err != nil {
-		tempFile.Close()
-		api.RespondError(c, http.StatusInternalServerError, "Failed to save temporary theme file")
-		return
-	}
-	if err := tempFile.Close(); err != nil {
-		api.RespondError(c, http.StatusInternalServerError, "Failed to save temporary theme file")
+	if !strings.EqualFold(hex.EncodeToString(sum), selected.SHA256) {
+		api.RespondError(c, http.StatusBadRequest, "Theme SHA-256 checksum does not match the market catalog")
 		return
 	}
 	manifest, err := peekThemeFromZip(tempPath)
@@ -353,12 +337,6 @@ func InstallThemeFromMarket(c *gin.Context) {
 		api.RespondError(c, http.StatusBadRequest, err.Error())
 		return
 	}
-	auditlog.Log(
-		c.ClientIP(),
-		c.GetString("uuid"),
-		fmt.Sprintf("Install theme from market: short=%s, version=%s, source=%s(%s)", installed.Short, installed.Version, source.Name, source.ID),
-		"info",
-	)
 	api.RespondSuccessMessage(c, "Theme installed from market", installed)
 }
 
@@ -371,7 +349,7 @@ func fetchThemeMarketCatalog(source ThemeMarketSource, force bool) ([]ThemeMarke
 			return append([]ThemeMarketTheme(nil), cached.Themes...), nil
 		}
 	}
-	data, err := DownloadMarketURL(source.URL, marketCatalogMaxSize)
+	data, err := downloadThemeMarketURL(source.URL, marketCatalogMaxSize)
 	if err != nil {
 		return nil, err
 	}
@@ -414,10 +392,10 @@ func parseThemeMarketCatalog(data []byte) ([]ThemeMarketTheme, error) {
 }
 
 func validateThemeMarketTheme(theme ThemeMarketTheme) error {
-	if !isMarketText(theme.Name) || theme.Short == "" || theme.Version == "" || !isMarketText(theme.Author) {
+	if !isThemeMarketText(theme.Name) || theme.Short == "" || theme.Version == "" || !isThemeMarketText(theme.Author) {
 		return errors.New("name, short, version and author are required")
 	}
-	if !isValidMarketShort(theme.Short) {
+	if !isValidThemeShort(theme.Short) {
 		return errors.New("short contains invalid characters")
 	}
 	if (theme.Download == "") != (theme.SHA256 == "") {
@@ -432,7 +410,7 @@ func validateThemeMarketTheme(theme ThemeMarketTheme) error {
 		if value == "" && (field == "preview" || field == "download") {
 			continue
 		}
-		if err := validateMarketURLSyntax(value); err != nil {
+		if err := validateThemeMarketURLSyntax(value); err != nil {
 			return fmt.Errorf("%s: %w", field, err)
 		}
 	}
@@ -449,18 +427,75 @@ func validateThemeMarketTheme(theme ThemeMarketTheme) error {
 	return nil
 }
 
-// isMarketText reports whether a market entry field is usable: a non-empty
-// string or an i18n object with at least one non-empty value.
-func isMarketText(value any) bool {
-	return models.IsLocalizedText(value)
+func isThemeMarketText(value any) bool {
+	switch text := value.(type) {
+	case string:
+		return strings.TrimSpace(text) != ""
+	case map[string]any:
+		for _, item := range text {
+			if itemText, ok := item.(string); ok && strings.TrimSpace(itemText) != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
-func validateMarketURLSyntax(rawURL string) error {
+func validateThemeMarketURLSyntax(rawURL string) error {
 	parsed, err := url.Parse(rawURL)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Hostname() == "" || parsed.User != nil {
 		return errors.New("must be a valid HTTP or HTTPS URL")
 	}
 	return nil
+}
+
+func downloadThemeMarketURL(rawURL string, maxSize int64) ([]byte, error) {
+	rawURL = applyThemeGitHubProxy(rawURL)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	data, err := themehttp.DownloadBytes(ctx, rawURL, maxSize)
+	if err != nil {
+		return nil, marketFetchError(err)
+	}
+	return data, nil
+}
+
+func downloadThemeMarketFile(rawURL string, maxSize int64) (string, []byte, error) {
+	rawURL = applyThemeGitHubProxy(rawURL)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	path, sum, err := themehttp.DownloadFile(ctx, rawURL, maxSize, "lite-market-theme")
+	if err != nil {
+		return "", nil, marketFetchError(err)
+	}
+	return path, sum, nil
+}
+
+func marketFetchError(err error) error {
+	switch {
+	case errors.Is(err, themehttp.ErrInvalidURL):
+		return errors.New("invalid URL")
+	case errors.Is(err, themehttp.ErrUnsupportedScheme):
+		return errors.New("only public HTTP and HTTPS URLs are allowed")
+	case errors.Is(err, themehttp.ErrPrivateAddress):
+		return errors.New("requests to private or reserved addresses are not allowed")
+	case errors.Is(err, themehttp.ErrDNS):
+		return errors.New("DNS lookup failed")
+	case errors.Is(err, themehttp.ErrRedirect), errors.Is(err, themehttp.ErrTooManyRedirects):
+		return errors.New("redirect was rejected")
+	case errors.Is(err, themehttp.ErrTimeout):
+		return errors.New("download timed out")
+	case errors.Is(err, themehttp.ErrHTTPStatus):
+		return err
+	case errors.Is(err, themehttp.ErrEmpty):
+		return errors.New("empty response")
+	case errors.Is(err, themehttp.ErrTooLarge):
+		return errors.New("response exceeds the size limit")
+	case errors.Is(err, themehttp.ErrTempFile):
+		return errors.New("failed to write temporary file")
+	default:
+		return err
+	}
 }
 
 func invalidateThemeMarketCache(rawURL string) {

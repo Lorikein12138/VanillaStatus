@@ -39,10 +39,9 @@ func TestRollupKeepsTagSeriesSeparate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("compact: %v", err)
 	}
-	// Historical minutes are written directly by WriteBatch, so Compact has no
-	// remaining hot buckets to seal.
-	if written != 0 {
-		t.Fatalf("compact unexpectedly rewrote %d rollup buckets", written)
+	// Two distinct tag series in the one bucket => two rollup rows.
+	if written != 2 {
+		t.Fatalf("expected 2 rollup series (one per device_index), got %d", written)
 	}
 
 	q := func(dev string) AggregateQuery {
@@ -52,9 +51,8 @@ func TestRollupKeepsTagSeriesSeparate(t *testing.T) {
 				Start: base, End: base.Add(10 * time.Minute),
 				Tags: map[string]string{"device_index": dev},
 			},
-			Aggregation:    AggAvg,
-			Interval:       time.Minute,
-			PreserveSeries: true,
+			Aggregation: AggAvg,
+			Interval:    time.Minute,
 		}
 	}
 	// device 0: avg of 10..19 = 14.5
@@ -139,6 +137,14 @@ func TestRollupTagPercentileSurvivesRetention(t *testing.T) {
 	}
 	if _, err := s.Compact(ctx, base.Add(48*time.Hour)); err != nil {
 		t.Fatalf("compact: %v", err)
+	}
+	// Raw gone.
+	raw, err := s.Query(ctx, Query{MetricName: "lat", EntityID: "n1", Start: base, End: base.Add(time.Hour)})
+	if err != nil {
+		t.Fatalf("query raw: %v", err)
+	}
+	if len(raw) != 0 {
+		t.Fatalf("expected raw deleted, got %d", len(raw))
 	}
 	// p90 of region=ap must be near the ap-only exact (≈89), NOT pulled up toward
 	// the eu values (which would happen if tags were merged).
@@ -309,7 +315,7 @@ func TestDeleteMetricRemovesRollups(t *testing.T) {
 		t.Fatalf("create: %v", err)
 	}
 	base := time.Date(2026, 6, 18, 0, 0, 0, 0, time.UTC)
-	if err := s.Write(ctx, Point{MetricName: "gone", EntityID: "agent-001", Timestamp: base, Value: 1}); err != nil {
+	if err := s.WriteBatch(ctx, []Point{Point{MetricName: "gone", EntityID: "agent-001", Timestamp: base, Value: 1}}); err != nil {
 		t.Fatalf("write: %v", err)
 	}
 	if _, err := s.Compact(ctx, base.Add(time.Hour)); err != nil {

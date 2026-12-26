@@ -8,14 +8,12 @@ import (
 	"log/slog"
 	"os"
 	"strings"
-
-	"github.com/go-sql-driver/mysql"
 )
 
 var defaultLogger *slog.Logger
 
 // ConsoleHandler keeps console logs concise while retaining structured fields.
-// Example: 2026/07/21 10:51:52 [INFO/SERVER] Starting server on 0.0.0.0:25774 ...
+// Example: 2026/07/21 10:51:52 [INFO/SERVER] Starting server on 0.0.0.0:27777 ...
 type ConsoleHandler struct {
 	w      io.Writer
 	level  slog.Level
@@ -127,16 +125,6 @@ func formatValue(value slog.Value) string {
 func Setup(level slog.Level) {
 	defaultLogger = slog.New(NewConsoleHandler(os.Stdout, level))
 	slog.SetDefault(defaultLogger)
-	// The MySQL driver otherwise writes critical connection errors directly to stderr.
-	_ = mysql.SetLogger(mysqlDriverLogger{})
-}
-
-// mysqlDriverLogger bridges go-sql-driver/mysql's Logger interface to the
-// process-wide structured logging surface.
-type mysqlDriverLogger struct{}
-
-func (mysqlDriverLogger) Print(args ...any) {
-	ErrorArgs("mysql", args...)
 }
 
 func logger() *slog.Logger {
@@ -150,9 +138,6 @@ func logArgs(component string, args []any) []any {
 	return append([]any{"component", component}, args...)
 }
 
-func Debug(component, message string, args ...any) {
-	logger().Debug(message, logArgs(component, args)...)
-}
 func Info(component, message string, args ...any) {
 	logger().Info(message, logArgs(component, args)...)
 }
@@ -163,13 +148,12 @@ func Error(component, message string, args ...any) {
 	logger().Error(message, logArgs(component, args)...)
 }
 
-func Debugf(component, format string, args ...any) { Debug(component, fmt.Sprintf(format, args...)) }
 func Infof(component, format string, args ...any)  { Info(component, fmt.Sprintf(format, args...)) }
 func Warnf(component, format string, args ...any)  { Warn(component, fmt.Sprintf(format, args...)) }
 func Errorf(component, format string, args ...any) { Error(component, fmt.Sprintf(format, args...)) }
 
-func InfoArgs(component string, args ...any)  { Info(component, fmt.Sprint(args...)) }
-func WarnArgs(component string, args ...any)  { Warn(component, fmt.Sprint(args...)) }
+func InfoArgs(component string, args ...any) { Info(component, fmt.Sprint(args...)) }
+
 func ErrorArgs(component string, args ...any) { Error(component, fmt.Sprint(args...)) }
 
 func Fatalf(component, format string, args ...any) {

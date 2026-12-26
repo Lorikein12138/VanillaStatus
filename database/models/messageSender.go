@@ -8,9 +8,10 @@ type MessageSenderProvider struct {
 }
 
 type EventMessage struct {
-	Event   any       `json:"event"`
+	Kind    string    `json:"kind,omitempty"`
+	Event   string    `json:"event"`
 	Clients []Client  `json:"clients"`
 	Time    time.Time `json:"time"`
-	Message any       `json:"message"`
-	Emoji   any       `json:"emoji"`
+	Message string    `json:"message"`
+	Emoji   string    `json:"emoji"`
 }

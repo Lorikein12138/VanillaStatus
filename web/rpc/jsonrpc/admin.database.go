@@ -2,15 +2,15 @@ package jsonrpc
 
 import (
 	"context"
-	"fmt"
 	"sync"
+	"time"
 
-	"github.com/komari-monitor/komari/cmd/flags"
-	"github.com/komari-monitor/komari/database/auditlog"
-	"github.com/komari-monitor/komari/database/dbcore"
-	"github.com/komari-monitor/komari/internal/metricstore"
-	"github.com/komari-monitor/komari/pkg/metric"
-	"github.com/komari-monitor/komari/pkg/rpc"
+	"github.com/nuomiiiii/lite/cmd/flags"
+	"github.com/nuomiiiii/lite/database/auditlog"
+	"github.com/nuomiiiii/lite/database/dbcore"
+	"github.com/nuomiiiii/lite/database/metricstore"
+	"github.com/nuomiiiii/lite/pkg/metric"
+	"github.com/nuomiiiii/lite/pkg/rpc"
 )
 
 const (
@@ -20,12 +20,50 @@ const (
 
 var databaseMaintenanceMu sync.Mutex
 
+type databaseFileSizes struct {
+	Database int64 `json:"database"`
+	WAL      int64 `json:"wal"`
+	SHM      int64 `json:"shm"`
+}
+
+func (sizes databaseFileSizes) total() int64 {
+	return sizes.Database + sizes.WAL + sizes.SHM
+}
+
 type databaseStorageStatus struct {
-	Driver   string `json:"driver"`
-	Location string `json:"location"`
-	Size     *int64 `json:"size"`
-	Action   string `json:"action"`
-	Error    string `json:"error,omitempty"`
+	Driver   string                 `json:"driver"`
+	Location string                 `json:"location"`
+	Size     *int64                 `json:"size"`
+	Files    *databaseFileSizes     `json:"files,omitempty"`
+	Runtime  *databaseRuntimeStatus `json:"runtime,omitempty"`
+	Action   string                 `json:"action"`
+	Error    string                 `json:"error,omitempty"`
+}
+
+type databaseDigestHandoffStatus struct {
+	Metric string     `json:"metric"`
+	Reason string     `json:"reason"`
+	At     *time.Time `json:"at"`
+}
+
+type databaseRuntimeStatus struct {
+	Compacting                    bool                          `json:"compacting"`
+	CurrentMetric                 string                        `json:"current_metric"`
+	Progress                      int                           `json:"progress"`
+	Total                         int                           `json:"total"`
+	CycleWritten                  int                           `json:"cycle_written"`
+	CycleStartedAt                *time.Time                    `json:"cycle_started_at"`
+	LastStepAt                    *time.Time                    `json:"last_step_at"`
+	LastCycleCompletedAt          *time.Time                    `json:"last_cycle_completed_at"`
+	CheckpointApplicable          bool                          `json:"checkpoint_applicable"`
+	LastCheckpointAttemptAt       *time.Time                    `json:"last_checkpoint_attempt_at"`
+	LastCheckpointSuccessAt       *time.Time                    `json:"last_checkpoint_success_at"`
+	NextCheckpointAt              *time.Time                    `json:"next_checkpoint_at"`
+	CheckpointPending             bool                          `json:"checkpoint_pending"`
+	ConsecutiveCheckpointFailures int                           `json:"consecutive_checkpoint_failures"`
+	ConsecutiveCycleFailures      int                           `json:"consecutive_cycle_failures"`
+	LastError                     string                        `json:"last_error,omitempty"`
+	DigestHandoffDeferred         []databaseDigestHandoffStatus `json:"digest_handoff_deferred"`
 }
 
 type databaseStatusResponse struct {
@@ -93,52 +131,14 @@ func adminVacuumDatabase(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.
 
 	actor, ip := auditActor(ctx)
 	level := "warn"
-	summary := "Database space reclaim"
+	key := "audit.database_reclaim"
 	if !response.AllSucceeded {
-		summary = "Database space reclaim completed with errors"
+		key = "audit.database_reclaim_error"
 		level = "error"
 	}
-	auditlog.Log(ip, actor, auditlog.JoinLines(
-		summary,
-		formatDatabaseMaintenanceAuditLine("Main", main),
-		formatDatabaseMaintenanceAuditLine("Monitoring", monitoring),
-	), level)
+	auditlog.Event(ip, actor, level, key, nil)
 
 	return response, nil
-}
-
-func formatDatabaseMaintenanceAuditLine(label string, res databaseMaintenanceResult) string {
-	driverAction := res.Driver
-	if res.Action != "" {
-		if driverAction != "" {
-			driverAction += "/" + res.Action
-		} else {
-			driverAction = res.Action
-		}
-	}
-	prefix := label
-	if driverAction != "" {
-		prefix = fmt.Sprintf("%s (%s)", label, driverAction)
-	}
-	if !res.Success {
-		detail := res.Error
-		if detail == "" {
-			detail = "failed"
-		}
-		return fmt.Sprintf("%s: error=%s", prefix, detail)
-	}
-	switch {
-	case res.Before != nil && res.After != nil:
-		delta := *res.Before - *res.After
-		if delta >= 0 {
-			return fmt.Sprintf("%s: %s -> %s (reclaimed %s)", prefix, auditlog.FormatBytes(*res.Before), auditlog.FormatBytes(*res.After), auditlog.FormatBytes(delta))
-		}
-		return fmt.Sprintf("%s: %s -> %s", prefix, auditlog.FormatBytes(*res.Before), auditlog.FormatBytes(*res.After))
-	case res.After != nil:
-		return fmt.Sprintf("%s: after=%s", prefix, auditlog.FormatBytes(*res.After))
-	default:
-		return fmt.Sprintf("%s: ok", prefix)
-	}
 }
 
 func newDatabaseMaintenanceResponse(main, monitoring databaseMaintenanceResult) databaseMaintenanceResponse {
@@ -158,12 +158,17 @@ func mainDatabaseStatus() databaseStorageStatus {
 		Location: databaseLocationLocal,
 		Action:   string(metric.MaintenanceVacuum),
 	}
-	size, err := dbcore.StorageSize()
+	files, err := dbcore.StorageFiles()
 	if err != nil {
 		status.Error = err.Error()
 		return status
 	}
-	status.Size = int64Pointer(size)
+	status.Files = &databaseFileSizes{
+		Database: files.Database,
+		WAL:      files.WAL,
+		SHM:      files.SHM,
+	}
+	status.Size = int64Pointer(status.Files.total())
 	return status
 }
 
@@ -174,11 +179,53 @@ func monitoringDatabaseStatus(ctx context.Context) databaseStorageStatus {
 		Action: string(info.Action),
 	}
 	status.Location = databaseLocationForDriver(info.Driver)
+	if info.Driver != "" {
+		status.Runtime = newDatabaseRuntimeStatus(info.Driver, metricstore.GetRuntimeStatus())
+	}
 	if err != nil {
 		status.Error = err.Error()
 		return status
 	}
+	if info.Files != nil {
+		status.Files = &databaseFileSizes{
+			Database: info.Files.Database,
+			WAL:      info.Files.WAL,
+			SHM:      info.Files.SHM,
+		}
+	}
 	status.Size = int64Pointer(info.Size)
+	return status
+}
+
+func newDatabaseRuntimeStatus(driver metric.Driver, runtime metricstore.RuntimeStatus) *databaseRuntimeStatus {
+	status := &databaseRuntimeStatus{
+		Compacting:                    runtime.Compacting,
+		CurrentMetric:                 runtime.CurrentMetric,
+		Progress:                      runtime.Progress,
+		Total:                         runtime.Total,
+		CycleWritten:                  runtime.CycleWritten,
+		CycleStartedAt:                nonZeroTimePointer(runtime.CycleStartedAt),
+		LastStepAt:                    nonZeroTimePointer(runtime.LastStepAt),
+		LastCycleCompletedAt:          nonZeroTimePointer(runtime.LastCycleCompletedAt),
+		CheckpointApplicable:          driver == metric.DriverSQLite,
+		CheckpointPending:             runtime.CheckpointPending,
+		ConsecutiveCheckpointFailures: runtime.ConsecutiveCheckpointFailures,
+		ConsecutiveCycleFailures:      runtime.ConsecutiveCycleFailures,
+		LastError:                     runtime.LastError,
+		DigestHandoffDeferred:         make([]databaseDigestHandoffStatus, 0, len(runtime.DigestHandoffDeferred)),
+	}
+	if status.CheckpointApplicable {
+		status.LastCheckpointAttemptAt = nonZeroTimePointer(runtime.LastCheckpointAttemptAt)
+		status.LastCheckpointSuccessAt = nonZeroTimePointer(runtime.LastCheckpointSuccessAt)
+		status.NextCheckpointAt = nonZeroTimePointer(runtime.NextCheckpointAt)
+	}
+	for _, deferred := range runtime.DigestHandoffDeferred {
+		status.DigestHandoffDeferred = append(status.DigestHandoffDeferred, databaseDigestHandoffStatus{
+			Metric: deferred.Metric,
+			Reason: deferred.Reason,
+			At:     nonZeroTimePointer(deferred.At),
+		})
+	}
 	return status
 }
 
@@ -263,6 +310,14 @@ func appendMeasurementError(current, phase string, err error) string {
 }
 
 func int64Pointer(value int64) *int64 {
+	return &value
+}
+
+func nonZeroTimePointer(value time.Time) *time.Time {
+	if value.IsZero() {
+		return nil
+	}
+	value = value.UTC()
 	return &value
 }
 

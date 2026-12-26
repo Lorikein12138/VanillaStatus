@@ -9,18 +9,40 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/komari-monitor/komari/cmd/flags"
+	"github.com/nuomiiiii/lite/cmd/flags"
 )
 
 var maintenanceMu sync.Mutex
 
+// SQLiteFileSizes separates the persistent database file from runtime
+// sidecars. WAL and SHM are real disk usage, but they fluctuate independently
+// from the retained database contents.
+type SQLiteFileSizes struct {
+	Database int64
+	WAL      int64
+	SHM      int64
+}
+
+func (sizes SQLiteFileSizes) Total() int64 {
+	return sizes.Database + sizes.WAL + sizes.SHM
+}
+
 // StorageSize returns the bytes occupied by the main SQLite database and its
 // WAL/SHM sidecar files.
 func StorageSize() (int64, error) {
-	if !flags.IsSQLite() {
-		return 0, errors.New("main database size is only available for SQLite")
+	files, err := StorageFiles()
+	if err != nil {
+		return 0, err
 	}
-	return sqliteFileSetSize(resolveDatabaseFile())
+	return files.Total(), nil
+}
+
+// StorageFiles returns the physical files used by the main SQLite database.
+func StorageFiles() (SQLiteFileSizes, error) {
+	if !flags.IsSQLite() {
+		return SQLiteFileSizes{}, errors.New("main database size is only available for SQLite")
+	}
+	return sqliteFileSetSizes(resolveDatabaseFile())
 }
 
 // ReclaimSpace checkpoints the main database WAL and rewrites the SQLite file.
@@ -31,6 +53,9 @@ func ReclaimSpace(ctx context.Context) error {
 
 	maintenanceMu.Lock()
 	defer maintenanceMu.Unlock()
+
+	resumeReadPool := pauseSQLiteReadPool()
+	defer resumeReadPool()
 
 	db, err := GetDBInstance().DB()
 	if err != nil {
@@ -60,33 +85,38 @@ func checkpointSQLiteWAL(ctx context.Context, db *sql.DB) error {
 	return nil
 }
 
-func sqliteFileSetSize(dsn string) (int64, error) {
+func sqliteFileSetSizes(dsn string) (SQLiteFileSizes, error) {
 	path := strings.TrimPrefix(strings.TrimSpace(dsn), "file:")
 	if index := strings.IndexByte(path, '?'); index >= 0 {
 		path = path[:index]
 	}
 	if path == "" || path == ":memory:" || strings.Contains(strings.ToLower(dsn), "mode=memory") {
-		return 0, errors.New("database is not backed by a local file")
+		return SQLiteFileSizes{}, errors.New("database is not backed by a local file")
 	}
 
-	var total int64
+	var sizes SQLiteFileSizes
 	foundDatabase := false
 	for _, suffix := range []string{"", "-wal", "-shm"} {
 		info, err := os.Stat(path + suffix)
 		switch {
 		case err == nil:
-			total += info.Size()
-			if suffix == "" {
+			switch suffix {
+			case "":
+				sizes.Database = info.Size()
 				foundDatabase = true
+			case "-wal":
+				sizes.WAL = info.Size()
+			case "-shm":
+				sizes.SHM = info.Size()
 			}
 		case errors.Is(err, os.ErrNotExist):
 			continue
 		default:
-			return 0, fmt.Errorf("stat database file %q: %w", path+suffix, err)
+			return SQLiteFileSizes{}, fmt.Errorf("stat database file %q: %w", path+suffix, err)
 		}
 	}
 	if !foundDatabase {
-		return 0, fmt.Errorf("database file %q does not exist", path)
+		return SQLiteFileSizes{}, fmt.Errorf("database file %q does not exist", path)
 	}
-	return total, nil
+	return sizes, nil
 }

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -14,7 +15,7 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
-	"github.com/komari-monitor/komari/internal/sqlitetune"
+	_ "github.com/mattn/go-sqlite3"
 )
 
 // Store is the main metric storage handle.
@@ -41,6 +42,13 @@ type Store struct {
 	//
 	// ownedReadDB 表示 Store 是否应关闭 readDB。
 	ownedReadDB bool
+	// heavyReadGate keeps historical decode work bounded independently of the
+	// number of connected agents and HTTP requests.
+	heavyReadGate chan struct{}
+	// axisCache keeps only immutable decoded shared time axes. Its fixed budget
+	// prevents dashboard query acceleration from scaling memory with fleet size.
+	axisCacheMu sync.Mutex
+	axisCache   *sqliteAxisCache
 	// dialect renders backend-specific SQL.
 	//
 	// dialect 渲染后端专用 SQL。
@@ -57,31 +65,14 @@ type Store struct {
 	// retentionMu serializes a retention change with writes and compaction so a
 	// disabled metric cannot be repopulated by an in-flight operation.
 	retentionMu sync.RWMutex
-	// ingestMu keeps the exact-sample upsert and its hot-rollup update atomic
-	// with respect to other writers.
-	ingestMu sync.Mutex
-	// rollupViewMu keeps persisted and hot rollups as one queryable view while
-	// closed buckets move into the database or replace an earlier summary.
-	rollupViewMu sync.RWMutex
-	// rawMu protects the compact exact-sample window used by Store.Query.
-	rawMu sync.RWMutex
-	raw   map[rawSeriesKey]*rawSeries
-	// hotMu protects minute summaries that may still receive an exact upsert
-	// from the ten-minute raw window. Exact samples are never persisted.
-	hotMu      sync.RWMutex
-	hot        map[hotRollupKey]*rollupBucket
-	hotReplace map[hotRollupKey]struct{}
-	// hotOldest is a lower bound on every hot key's bucket, letting a write
-	// skip the closed-bucket scan. Zero forces a scan that recomputes it.
-	hotOldest int64
-	// coarseMu protects in-memory parent buckets. Coarser tiers are only
-	// materialized once their source window has remained closed long enough for
-	// the raw late-arrival window to pass.
-	coarseMu sync.RWMutex
-	coarse   map[coarseRollupKey]*coarseRollup
-	// coarseNextClose is a lower bound on when any coarse parent can close.
-	// Zero forces a scan that recomputes it.
-	coarseNextClose int64
+	// defsMu guards the in-memory metric_definitions cache so hot WriteBatch and
+	// lookup paths avoid querying SQLite on every batch.
+	defsMu                    sync.RWMutex
+	defsGen                   uint64
+	defsCache                 map[string]Definition
+	defsList                  []Definition
+	defsLoaded                bool
+	testAfterDefinitionsQuery func()
 	// mu protects closed state.
 	//
 	// mu 保护 closed 状态。
@@ -90,50 +81,21 @@ type Store struct {
 	//
 	// closed 表示 Close 是否已经被调用。
 	closed bool
-	// definitionCache memoizes retention days by metric name for the write
-	// path. Every definition change made through this Store invalidates it;
-	// definitionCacheTTL bounds staleness from changes made elsewhere.
-	definitionCacheMu  sync.Mutex
-	definitionCache    map[string]int
-	definitionCacheAt  time.Time
-	definitionCacheGen uint64
+	// sqliteStorageV3 reports that points/rollups are compatibility views over
+	// the normalized SQLite series/value tables.
+	sqliteStorageV3 bool
+	// sqliteStorageV4 reports that sealed raw points are stored in lossless
+	// compressed blocks in addition to the V3-compatible hot table.
+	sqliteStorageV4 bool
+	// sqlitePingMerged reports that ping.loss is a virtual projection over the
+	// single physical ping.latency_ms series introduced by SQLite format V8.
+	sqlitePingMerged bool
 }
 
-const definitionCacheTTL = time.Second
-
-func (s *Store) invalidateDefinitionCache() {
-	s.definitionCacheMu.Lock()
-	s.definitionCache = nil
-	s.definitionCacheGen++
-	s.definitionCacheMu.Unlock()
-}
-
-// metricRetentions returns retention days keyed by metric name. The returned
-// map is shared and must not be modified.
-func (s *Store) metricRetentions(ctx context.Context, reload bool) (map[string]int, error) {
-	s.definitionCacheMu.Lock()
-	cached, gen := s.definitionCache, s.definitionCacheGen
-	fresh := cached != nil && time.Since(s.definitionCacheAt) < definitionCacheTTL
-	s.definitionCacheMu.Unlock()
-	if fresh && !reload {
-		return cached, nil
-	}
-	defs, err := s.ListMetrics(ctx)
-	if err != nil {
-		return nil, err
-	}
-	retentions := make(map[string]int, len(defs))
-	for _, def := range defs {
-		retentions[def.Name] = def.RetentionDays
-	}
-	s.definitionCacheMu.Lock()
-	// A change committed while ListMetrics ran may not be visible in defs.
-	if s.definitionCacheGen == gen {
-		s.definitionCache = retentions
-		s.definitionCacheAt = time.Now()
-	}
-	s.definitionCacheMu.Unlock()
-	return retentions, nil
+// IsVirtualMetric reports whether a public metric is projected from another
+// physical series and must therefore be omitted from storage maintenance jobs.
+func (s *Store) IsVirtualMetric(metricName string) bool {
+	return s != nil && s.sqlitePingMerged && metricName == sqliteVirtualPingLossMetric
 }
 
 // Open initializes a Store from a Config.
@@ -149,6 +111,13 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	if cfg.Driver == DriverMySQL && cfg.DB == nil {
+		sanitized, err := sanitizeMySQLDSN(cfg.DSN)
+		if err != nil {
+			return nil, err
+		}
+		cfg.DSN = sanitized
+	}
 	if cfg.Driver == DriverSQLite {
 		var err error
 		cfg, err = prepareSQLiteConfig(cfg)
@@ -157,34 +126,40 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 		}
 	}
 
+	heavyReadConcurrency := cfg.HeavyReadConcurrency
+	if heavyReadConcurrency <= 0 {
+		heavyReadConcurrency = cfg.SQLite.HeavyReadConcurrency
+	}
+	if heavyReadConcurrency <= 0 {
+		heavyReadConcurrency = cfg.SQLite.ReadPoolSize
+	}
+	if heavyReadConcurrency <= 0 {
+		heavyReadConcurrency = 1
+	}
 	s := &Store{
 		cfg:     cfg,
 		dialect: newDialect(cfg.Driver),
 		tables: tables{
-			definitions: tableName(cfg.TablePrefix, "definitions"),
-			points:      tableName(cfg.TablePrefix, "points"),
-			series:      tableName(cfg.TablePrefix, "series"),
-			resolutions: tableName(cfg.TablePrefix, "resolutions"),
-			labels:      tableName(cfg.TablePrefix, "label_sets"),
-			rollups:     tableName(cfg.TablePrefix, "rollups"),
-			watermarks:  tableName(cfg.TablePrefix, "compaction_watermarks"),
-			state:       tableName(cfg.TablePrefix, "store_state"),
+			definitions:  tableName(cfg.TablePrefix, "definitions"),
+			points:       tableName(cfg.TablePrefix, "points"),
+			rollups:      tableName(cfg.TablePrefix, "rollups"),
+			watermarks:   tableName(cfg.TablePrefix, "compaction_watermarks"),
+			series:       tableName(cfg.TablePrefix, "series"),
+			labels:       tableName(cfg.TablePrefix, "labels"),
+			resolutions:  tableName(cfg.TablePrefix, "resolutions"),
+			pointValues:  tableName(cfg.TablePrefix, "point_values"),
+			pointBlocks:  tableName(cfg.TablePrefix, "point_blocks"),
+			pointAxes:    tableName(cfg.TablePrefix, "point_axes"),
+			rollupValues: tableName(cfg.TablePrefix, "rollup_values"),
+			rollupBlocks: tableName(cfg.TablePrefix, "rollup_blocks"),
+			rollupAxes:   tableName(cfg.TablePrefix, "rollup_axes"),
 		},
-		raw:        make(map[rawSeriesKey]*rawSeries),
-		hot:        make(map[hotRollupKey]*rollupBucket),
-		hotReplace: make(map[hotRollupKey]struct{}),
-		coarse:     make(map[coarseRollupKey]*coarseRollup),
+		heavyReadGate: make(chan struct{}, heavyReadConcurrency),
+		axisCache:     newSQLiteAxisCache(defaultSQLiteAxisCacheBytes),
 	}
 
 	if cfg.DB != nil {
 		s.db = cfg.DB
-	} else if cfg.Driver == DriverSQLite {
-		db, err := sqlitetune.Open(cfg.DSN, sqliteTuneOptions(cfg.SQLite))
-		if err != nil {
-			return nil, err
-		}
-		s.db = db
-		s.ownedDB = true
 	} else {
 		db, err := sql.Open(cfg.driverName(), cfg.DSN)
 		if err != nil {
@@ -204,21 +179,15 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 		s.db.SetConnMaxLifetime(cfg.ConnMaxLifetime)
 	}
 
-	pingCtx, cancel := context.WithTimeout(ctx, cfg.ConnectTimeout)
-	defer cancel()
-	if err := s.db.PingContext(pingCtx); err != nil {
+	if err := pingDatabaseWithTimeout(ctx, s.db, cfg.ConnectTimeout); err != nil {
 		if s.ownedDB {
 			_ = s.db.Close()
 		}
 		return nil, err
 	}
 
-	// Caller-owned pools cannot install a connector hook. Configure one
-	// currently acquired connection as a compatibility fallback; callers that
-	// rotate or expand their own SQLite pools remain responsible for applying
-	// the same settings to those new connections.
-	if cfg.Driver == DriverSQLite && cfg.DB != nil {
-		if err := s.configureSQLite(ctx, s.db); err != nil {
+	if cfg.Driver == DriverSQLite {
+		if err := s.configureSQLitePool(ctx, s.db, 1, cfg.SQLite.CacheSizeKB); err != nil {
 			if s.ownedDB {
 				_ = s.db.Close()
 			}
@@ -226,13 +195,63 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 		}
 	}
 
-	// Optional dedicated SQLite read pool. WAL lets readers run concurrently
-	// while writes stay serialized on the primary connection. Only meaningful
-	// for a file-backed database we own: a shared in-memory database cannot be
-	// reopened as a second pool (each connection is a separate memory db), and a
-	// caller-supplied *sql.DB owns its own pooling.
+	if cfg.AutoMigrate {
+		if err := s.Migrate(ctx); err != nil {
+			s.closeDBs()
+			return nil, err
+		}
+	} else if cfg.Driver == DriverSQLite {
+		pointType, err := sqliteObjectType(ctx, s.db, s.tables.points)
+		if err != nil {
+			s.closeDBs()
+			return nil, err
+		}
+		rollupType, err := sqliteObjectType(ctx, s.db, s.tables.rollups)
+		if err != nil {
+			s.closeDBs()
+			return nil, err
+		}
+		s.sqliteStorageV3 = pointType == "view" && rollupType == "view"
+		if s.sqliteStorageV3 {
+			blockType, err := sqliteObjectType(ctx, s.db, s.tables.pointBlocks)
+			if err != nil {
+				s.closeDBs()
+				return nil, err
+			}
+			rollupBlockType, err := sqliteObjectType(ctx, s.db, s.tables.rollupBlocks)
+			if err != nil {
+				s.closeDBs()
+				return nil, err
+			}
+			if (blockType == "table") != (rollupBlockType == "table") {
+				s.closeDBs()
+				return nil, fmt.Errorf("metric: incomplete SQLite V4 schema requires automatic migration")
+			}
+			s.sqliteStorageV4 = blockType == "table" && rollupBlockType == "table"
+			if s.sqliteStorageV4 {
+				var userVersion int
+				if err := s.db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&userVersion); err != nil {
+					s.closeDBs()
+					return nil, fmt.Errorf("metric: inspect SQLite storage version: %w", err)
+				}
+				if userVersion < sqliteStorageVersionCurrent {
+					s.closeDBs()
+					return nil, fmt.Errorf("metric: SQLite storage V%d requires automatic migration", userVersion)
+				}
+				s.sqlitePingMerged = true
+			}
+		}
+	}
+
+	// Open the optional read pool only after migrations finish. This keeps a
+	// second SQLite connection from holding stale schema state or read locks
+	// while an existing database is upgraded atomically.
 	if cfg.Driver == DriverSQLite && cfg.SQLite.ReadPoolSize > 1 && cfg.DB == nil && !isMemoryDSN(cfg.DSN) {
-		readDB, err := sqlitetune.Open(cfg.DSN, sqliteTuneOptions(cfg.SQLite))
+		// The primary connection uses BEGIN IMMEDIATE to serialize writers. Reads
+		// need a deferred transaction so a V4 hot/block snapshot does not reserve
+		// the write lock while it is being decoded.
+		readDSN := setSQLiteDSNParam(cfg.DSN, "_txlock", "deferred")
+		readDB, err := sql.Open(cfg.driverName(), readDSN)
 		if err != nil {
 			if s.ownedDB {
 				_ = s.db.Close()
@@ -244,7 +263,18 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 		if cfg.ConnMaxLifetime > 0 {
 			readDB.SetConnMaxLifetime(cfg.ConnMaxLifetime)
 		}
-		if err := readDB.PingContext(pingCtx); err != nil {
+		if err := pingDatabaseWithTimeout(ctx, readDB, cfg.ConnectTimeout); err != nil {
+			_ = readDB.Close()
+			if s.ownedDB {
+				_ = s.db.Close()
+			}
+			return nil, err
+		}
+		readCacheKB := cfg.SQLite.ReadCacheSizeKB
+		if readCacheKB <= 0 {
+			readCacheKB = cfg.SQLite.CacheSizeKB
+		}
+		if err := s.configureSQLitePool(ctx, readDB, cfg.SQLite.ReadPoolSize, readCacheKB); err != nil {
 			_ = readDB.Close()
 			if s.ownedDB {
 				_ = s.db.Close()
@@ -255,14 +285,13 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 		s.ownedReadDB = true
 	}
 
-	if cfg.AutoMigrate {
-		if err := s.Migrate(ctx); err != nil {
-			s.closeDBs()
-			return nil, err
-		}
-	}
-
 	return s, nil
+}
+
+func pingDatabaseWithTimeout(ctx context.Context, db *sql.DB, timeout time.Duration) error {
+	pingCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return db.PingContext(pingCtx)
 }
 
 // reader returns the connection pool to use for read-only queries: the
@@ -297,19 +326,15 @@ func prepareSQLiteConfig(cfg Config) (Config, error) {
 		cfg.SQLite.BusyTimeout = 5 * time.Second
 	}
 	if cfg.SQLite.CacheSizeKB == 0 {
-		cfg.SQLite.CacheSizeKB = 16 * 1024
+		cfg.SQLite.CacheSizeKB = 4 * 1024
 	}
-	// MMapSizeBytes == 0 表示显式禁用 mmap，而不是"未设置"：DefaultConfig 始终
-	// 填充 SQLiteOptions，因此这里的 0 是"跳过 mmap"的明确选择，不能被覆盖为
-	// 32MB。负数视为非法输入，归一为 0（禁用）。
-	if cfg.SQLite.MMapSizeBytes < 0 {
-		cfg.SQLite.MMapSizeBytes = 0
-	}
+	// MMapSizeBytes 0 disables mmap on purpose. Do not substitute a large
+	// mapping here: that reserved the whole metrics file (and more) in RSS.
 	if cfg.SQLite.WALAutoCheckpoint == 0 {
-		cfg.SQLite.WALAutoCheckpoint = 4000
+		cfg.SQLite.WALAutoCheckpoint = 256
 	}
 	if cfg.SQLite.JournalSizeLimitBytes == 0 {
-		cfg.SQLite.JournalSizeLimitBytes = 4 * 1024 * 1024
+		cfg.SQLite.JournalSizeLimitBytes = 1024 * 1024
 	}
 
 	if cfg.DB == nil {
@@ -317,7 +342,6 @@ func prepareSQLiteConfig(cfg Config) (Config, error) {
 			return cfg, err
 		}
 		cfg.DSN = appendSQLiteDSNParam(cfg.DSN, "_busy_timeout", fmt.Sprintf("%d", durationMillis(cfg.SQLite.BusyTimeout)))
-		cfg.DSN = appendSQLiteDSNParam(cfg.DSN, "_foreign_keys", "on")
 	}
 	return cfg, nil
 }
@@ -362,84 +386,107 @@ func isMemoryDSN(dsn string) bool {
 	return sqliteFilePath(dsn) == ":memory:"
 }
 
-// configureSQLite applies SQLite PRAGMA settings to one connection in a
-// caller-owned pool. Store-owned pools use a connector hook so every physical
-// connection receives the same configuration.
+// configureSQLite applies SQLite PRAGMA settings.
 //
-// configureSQLite 对调用方持有的 SQLite 连接池中的一个连接执行 PRAGMA；
-// Store 自己持有的连接池会在每个物理连接建立时配置。
-func (s *Store) configureSQLite(ctx context.Context, db *sql.DB) error {
-	return sqlitetune.Apply(ctx, db, sqliteTuneOptions(s.cfg.SQLite))
-}
+// configureSQLite 对 SQLite 连接执行 WAL、busy_timeout、cache 等 PRAGMA。
 
-func sqliteTuneOptions(options SQLiteOptions) sqlitetune.Options {
-	return sqlitetune.Options{
-		PageSize:              options.PageSize,
-		ForeignKeys:           true,
-		BusyTimeout:           options.BusyTimeout,
-		CacheSizeKB:           options.CacheSizeKB,
-		MMapSizeBytes:         options.MMapSizeBytes,
-		TempStoreMemory:       options.TempStoreMemory,
-		CacheSpill:            true,
-		WALAutoCheckpoint:     options.WALAutoCheckpoint,
-		JournalSizeLimitBytes: options.JournalSizeLimitBytes,
-		Synchronous:           sqliteSynchronousMode(options.PerformanceProfile),
+// configureSQLitePool eagerly opens every pooled connection while earlier
+// connections remain pinned. SQLite PRAGMAs such as cache_size, mmap_size and
+// temp_store are connection-local, so running them once through *sql.DB is not
+// sufficient for a multi-connection read pool.
+func (s *Store) configureSQLitePool(ctx context.Context, db *sql.DB, size, cacheSizeKB int) error {
+	if size < 1 {
+		size = 1
 	}
+	connections := make([]*sql.Conn, 0, size)
+	defer func() {
+		for _, connection := range connections {
+			_ = connection.Close()
+		}
+	}()
+	for i := 0; i < size; i++ {
+		connection, err := db.Conn(ctx)
+		if err != nil {
+			return err
+		}
+		connections = append(connections, connection)
+		if err := s.configureSQLiteConnection(ctx, connection, cacheSizeKB); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// sqliteSynchronousMode returns the synchronous mode for a profile.
+type sqlitePragmaExecer interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func (s *Store) configureSQLiteConnection(ctx context.Context, db sqlitePragmaExecer, cacheSizeKB int) error {
+	if s.cfg.SQLite.PageSize > 0 {
+		if _, err := db.ExecContext(ctx, fmt.Sprintf("PRAGMA page_size = %d", s.cfg.SQLite.PageSize)); err != nil {
+			return err
+		}
+	}
+
+	if cacheSizeKB <= 0 {
+		cacheSizeKB = s.cfg.SQLite.CacheSizeKB
+	}
+	pragmas := []string{
+		"PRAGMA journal_mode = WAL",
+		"PRAGMA foreign_keys = ON",
+		sqliteSynchronousPragma(s.cfg.SQLite.PerformanceProfile),
+		fmt.Sprintf("PRAGMA busy_timeout = %d", durationMillis(s.cfg.SQLite.BusyTimeout)),
+		fmt.Sprintf("PRAGMA cache_size = -%d", cacheSizeKB),
+		fmt.Sprintf("PRAGMA mmap_size = %d", s.cfg.SQLite.MMapSizeBytes),
+		fmt.Sprintf("PRAGMA wal_autocheckpoint = %d", s.cfg.SQLite.WALAutoCheckpoint),
+		fmt.Sprintf("PRAGMA journal_size_limit = %d", s.cfg.SQLite.JournalSizeLimitBytes),
+	}
+	if s.cfg.SQLite.TempStoreMemory {
+		pragmas = append(pragmas, "PRAGMA temp_store = MEMORY")
+	} else {
+		pragmas = append(pragmas, "PRAGMA temp_store = FILE")
+	}
+
+	for _, pragma := range pragmas {
+		if _, err := db.ExecContext(ctx, pragma); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// sqliteSynchronousPragma returns the synchronous PRAGMA for a profile.
 //
-// sqliteSynchronousMode 根据性能预设返回 SQLite synchronous 模式。
-func sqliteSynchronousMode(profile SQLitePerformanceProfile) sqlitetune.SynchronousMode {
+// sqliteSynchronousPragma 根据性能预设返回 SQLite synchronous PRAGMA。
+func sqliteSynchronousPragma(profile SQLitePerformanceProfile) string {
 	switch profile {
 	case SQLiteProfilePerformance:
-		return sqlitetune.SynchronousOff
+		return "PRAGMA synchronous = OFF"
 	case SQLiteProfileDurable:
-		return sqlitetune.SynchronousFull
+		return "PRAGMA synchronous = FULL"
 	default:
-		return sqlitetune.SynchronousNormal
+		return "PRAGMA synchronous = NORMAL"
 	}
 }
 
+// durationMillis converts a duration to rounded-up milliseconds.
+//
+// durationMillis 将 duration 转换为向上取整的毫秒数。
 func durationMillis(d time.Duration) int {
-	if d <= 0 {
-		return 0
-	}
-	return int((d + time.Millisecond - 1) / time.Millisecond)
+	return int(math.Ceil(float64(d) / float64(time.Millisecond)))
 }
 
 // Close closes resources owned by the Store.
 //
 // Close 关闭 Store 拥有的连接池；外部传入的 DB 不会被关闭。
 func (s *Store) Close() error {
-	// Block new writes, mark the store closed, then persist the remaining partial
-	// minute before closing owned pools. A clean shutdown should not discard the
-	// last observations merely because their wall-clock minute has not ended.
-	s.retentionMu.Lock()
-	defer s.retentionMu.Unlock()
-
 	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.closed {
-		s.mu.Unlock()
 		return nil
 	}
 	s.closed = true
-	s.mu.Unlock()
-
 	var firstErr error
-	flushCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	if err := s.flushAllHotRollups(flushCtx); err != nil {
-		firstErr = err
-	}
-	cancel()
-	s.rawMu.Lock()
-	s.raw = nil
-	s.rawMu.Unlock()
-	// Coarse summaries deliberately remain process-local until their window is
-	// sealed. The configured behavior drops an unsealed parent on shutdown.
-	s.coarseMu.Lock()
-	s.coarse = nil
-	s.coarseMu.Unlock()
 	if s.ownedReadDB && s.readDB != nil {
 		if err := s.readDB.Close(); err != nil {
 			firstErr = err
@@ -461,23 +508,6 @@ func (s *Store) Ping(ctx context.Context) error {
 		return err
 	}
 	return s.db.PingContext(ctx)
-}
-
-// QueryContext executes a raw read query against the Store's read pool.
-func (s *Store) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
-	if err := s.ensureOpen(); err != nil {
-		return nil, err
-	}
-	return s.reader().QueryContext(ctx, query, args...)
-}
-
-// ExecContext executes a raw statement against the Store's primary write pool.
-func (s *Store) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
-	if err := s.ensureOpen(); err != nil {
-		return nil, err
-	}
-	defer s.invalidateDefinitionCache()
-	return s.db.ExecContext(ctx, query, args...)
 }
 
 // ensureOpen verifies that the Store is not closed.
@@ -506,7 +536,6 @@ func (s *Store) CreateMetric(ctx context.Context, def Definition) error {
 	if err := def.Validate(); err != nil {
 		return err
 	}
-	defer s.invalidateDefinitionCache()
 	// Fail fast on an existing name so CreateMetric has create-only semantics.
 	// The plain INSERT below still enforces this at the database via the
 	// primary-key/unique constraint, closing the check-then-insert race.
@@ -519,7 +548,7 @@ func (s *Store) CreateMetric(ctx context.Context, def Definition) error {
 	if err != nil {
 		return err
 	}
-	now := timeMillis(time.Now())
+	now := time.Now().UTC().UnixNano()
 	_, err = s.db.ExecContext(
 		ctx,
 		insertDefinitionOnlySQL(s.dialect, s.tables),
@@ -534,6 +563,9 @@ func (s *Store) CreateMetric(ctx context.Context, def Definition) error {
 	)
 	if err != nil && isUniqueViolation(err) {
 		return fmt.Errorf("%w: metric %q", ErrAlreadyExists, def.Name)
+	}
+	if err == nil {
+		s.invalidateDefinitionsCache()
 	}
 	return err
 }
@@ -560,12 +592,11 @@ func (s *Store) UpsertMetric(ctx context.Context, def Definition) error {
 		s.retentionMu.Lock()
 		defer s.retentionMu.Unlock()
 	}
-	defer s.invalidateDefinitionCache()
 	metadata, err := encodeMap(def.Metadata)
 	if err != nil {
 		return err
 	}
-	now := timeMillis(time.Now())
+	now := time.Now().UTC().UnixNano()
 	_, err = s.db.ExecContext(
 		ctx,
 		s.dialect.insertDefinitionSQL(s.tables),
@@ -578,11 +609,109 @@ func (s *Store) UpsertMetric(ctx context.Context, def Definition) error {
 		now,
 		now,
 	)
-	if err != nil || def.RetentionDays != 0 {
+	if err != nil {
 		return err
 	}
-	_, err = s.deleteSeries(ctx, Query{MetricName: def.Name})
+	s.invalidateDefinitionsCache()
+	if def.RetentionDays != 0 {
+		return nil
+	}
+	_, err = s.DeleteSeries(ctx, Query{MetricName: def.Name})
 	return err
+}
+
+func cloneDefinition(def Definition) Definition {
+	if len(def.Metadata) > 0 {
+		cloned := make(map[string]string, len(def.Metadata))
+		for k, v := range def.Metadata {
+			cloned[k] = v
+		}
+		def.Metadata = cloned
+	}
+	return def
+}
+
+func (s *Store) invalidateDefinitionsCache() {
+	s.defsMu.Lock()
+	s.defsGen++
+	s.defsCache = nil
+	s.defsList = nil
+	s.defsLoaded = false
+	s.defsMu.Unlock()
+}
+
+func (s *Store) loadDefinitionsCached(ctx context.Context) (map[string]Definition, []Definition, error) {
+	return s.loadDefinitionsCachedOn(ctx, nil)
+}
+
+func (s *Store) loadDefinitionsCachedOn(ctx context.Context, q querier) (map[string]Definition, []Definition, error) {
+	canCache := q == nil || q == s.db || q == s.readDB
+	if q == nil {
+		q = s.reader()
+	}
+	for attempt := 0; ; attempt++ {
+		s.defsMu.RLock()
+		if s.defsLoaded {
+			byName := s.defsCache
+			list := s.defsList
+			s.defsMu.RUnlock()
+			return byName, list, nil
+		}
+		gen := s.defsGen
+		s.defsMu.RUnlock()
+
+		rows, err := q.QueryContext(ctx, fmt.Sprintf(
+			`SELECT name, type, unit, description, retention_days, metadata, created_at, updated_at FROM %s ORDER BY name ASC`,
+			s.tables.definitions,
+		))
+		if err != nil {
+			return nil, nil, err
+		}
+		var list []Definition
+		for rows.Next() {
+			def, err := scanDefinition(rows)
+			if err != nil {
+				_ = rows.Close()
+				return nil, nil, err
+			}
+			list = append(list, def)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, nil, err
+		}
+		_ = rows.Close()
+
+		byName := make(map[string]Definition, len(list))
+		for _, def := range list {
+			byName[def.Name] = def
+		}
+		if hook := s.testAfterDefinitionsQuery; hook != nil {
+			hook()
+		}
+
+		if !canCache {
+			return byName, list, nil
+		}
+		s.defsMu.Lock()
+		if s.defsGen == gen && !s.defsLoaded {
+			s.defsCache = byName
+			s.defsList = list
+			s.defsLoaded = true
+			s.defsMu.Unlock()
+			return byName, list, nil
+		}
+		if s.defsLoaded {
+			byName = s.defsCache
+			list = s.defsList
+			s.defsMu.Unlock()
+			return byName, list, nil
+		}
+		s.defsMu.Unlock()
+		if attempt >= 2 {
+			return byName, list, nil
+		}
+	}
 }
 
 // GetMetric loads one metric definition by name.
@@ -595,15 +724,15 @@ func (s *Store) GetMetric(ctx context.Context, name string) (Definition, error) 
 	if strings.TrimSpace(name) == "" {
 		return Definition{}, fmt.Errorf("%w: metric name is required", ErrInvalidArgument)
 	}
-	row := s.reader().QueryRowContext(ctx, fmt.Sprintf(
-		`SELECT name, type, unit, description, retention_days, metadata, created_at_milli, updated_at_milli FROM %s WHERE name = %s`,
-		s.tables.definitions, s.dialect.placeholder(1),
-	), name)
-	def, err := scanDefinition(row)
-	if errors.Is(err, sql.ErrNoRows) {
+	byName, _, err := s.loadDefinitionsCached(ctx)
+	if err != nil {
+		return Definition{}, err
+	}
+	def, ok := byName[name]
+	if !ok {
 		return Definition{}, ErrNotFound
 	}
-	return def, err
+	return cloneDefinition(def), nil
 }
 
 // ListMetrics lists all metric definitions.
@@ -613,29 +742,20 @@ func (s *Store) ListMetrics(ctx context.Context) ([]Definition, error) {
 	if err := s.ensureOpen(); err != nil {
 		return nil, err
 	}
-	rows, err := s.reader().QueryContext(ctx, fmt.Sprintf(
-		`SELECT name, type, unit, description, retention_days, metadata, created_at_milli, updated_at_milli FROM %s ORDER BY name ASC`,
-		s.tables.definitions,
-	))
+	_, list, err := s.loadDefinitionsCached(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	var out []Definition
-	for rows.Next() {
-		def, err := scanDefinition(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, def)
+	out := make([]Definition, len(list))
+	for i, def := range list {
+		out[i] = cloneDefinition(def)
 	}
-	return out, rows.Err()
+	return out, nil
 }
 
 // DeleteMetric deletes a metric definition and all of its raw and rollup data.
 //
-// DeleteMetric 删除指标定义及其所有 rollup 数据。
+// DeleteMetric 删除指标定义及其所有原始点和 rollup 数据。
 func (s *Store) DeleteMetric(ctx context.Context, name string) error {
 	if err := s.ensureOpen(); err != nil {
 		return err
@@ -643,28 +763,42 @@ func (s *Store) DeleteMetric(ctx context.Context, name string) error {
 	if strings.TrimSpace(name) == "" {
 		return fmt.Errorf("%w: metric name is required", ErrInvalidArgument)
 	}
-	s.retentionMu.Lock()
-	defer s.retentionMu.Unlock()
-	defer s.invalidateDefinitionCache()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if err = s.deleteRollupsForMetricTx(ctx, name, tx); err != nil {
+	if s.sqliteStorageV4 {
+		if _, err := s.deleteSQLiteV4PointsTx(ctx, tx, Query{MetricName: name}, nil); err != nil {
+			return err
+		}
+		if _, err := s.deleteSQLiteV4RollupsTx(ctx, tx, Query{MetricName: name}, nil, nil); err != nil {
+			return err
+		}
+	} else {
+		if _, err = tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %s WHERE metric_name = %s`, s.tables.rollups, s.dialect.placeholder(1)), name); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %s WHERE metric_name = %s`, s.tables.points, s.dialect.placeholder(1)), name)
+	}
+	if err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %s WHERE metric_name = %s`, s.tables.watermarks, s.dialect.placeholder(1)), name); err != nil {
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %s WHERE name = %s`, s.tables.definitions, s.dialect.placeholder(1)), name); err != nil {
 		return err
 	}
+	if err := s.pruneUnusedSQLiteSeries(ctx, tx); err != nil {
+		return err
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	_, rawErr := s.deleteRawPoints(name, "", nil)
-	_, hotErr := s.deleteHotRollups(name, "", nil, nil)
-	_, coarseErr := s.deleteCoarseRollupsMatching(name, "", nil)
-	return errors.Join(rawErr, hotErr, coarseErr)
+	s.invalidateDefinitionsCache()
+	return nil
 }
 
 // UpdateMetricRetention updates one metric's retention policy without deleting
@@ -684,7 +818,6 @@ func (s *Store) UpdateMetricRetention(ctx context.Context, name string, retentio
 
 	s.retentionMu.Lock()
 	defer s.retentionMu.Unlock()
-	defer s.invalidateDefinitionCache()
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -692,9 +825,9 @@ func (s *Store) UpdateMetricRetention(ctx context.Context, name string, retentio
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	updatedAt := timeMillis(time.Now())
+	updatedAt := time.Now().UTC().UnixNano()
 	result, err := tx.ExecContext(ctx,
-		fmt.Sprintf(`UPDATE %s SET retention_days = %s, updated_at_milli = %s WHERE name = %s`,
+		fmt.Sprintf(`UPDATE %s SET retention_days = %s, updated_at = %s WHERE name = %s`,
 			s.tables.definitions, s.dialect.placeholder(1), s.dialect.placeholder(2), s.dialect.placeholder(3)),
 		retentionDays, updatedAt, name,
 	)
@@ -711,6 +844,7 @@ func (s *Store) UpdateMetricRetention(ctx context.Context, name string, retentio
 	if err := tx.Commit(); err != nil {
 		return Definition{}, err
 	}
+	s.invalidateDefinitionsCache()
 	return s.GetMetric(ctx, name)
 }
 
@@ -731,7 +865,6 @@ func (s *Store) SetMetricRetention(ctx context.Context, name string, retentionDa
 
 	s.retentionMu.Lock()
 	defer s.retentionMu.Unlock()
-	defer s.invalidateDefinitionCache()
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -739,9 +872,9 @@ func (s *Store) SetMetricRetention(ctx context.Context, name string, retentionDa
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	updatedAt := timeMillis(time.Now())
+	updatedAt := time.Now().UTC().UnixNano()
 	result, err := tx.ExecContext(ctx,
-		fmt.Sprintf(`UPDATE %s SET retention_days = %s, updated_at_milli = %s WHERE name = %s`,
+		fmt.Sprintf(`UPDATE %s SET retention_days = %s, updated_at = %s WHERE name = %s`,
 			s.tables.definitions, s.dialect.placeholder(1), s.dialect.placeholder(2), s.dialect.placeholder(3)),
 		retentionDays, updatedAt, name,
 	)
@@ -756,21 +889,33 @@ func (s *Store) SetMetricRetention(ctx context.Context, name string, retentionDa
 		return Definition{}, fmt.Errorf("%w: metric %q", ErrNotFound, name)
 	}
 	if retentionDays == 0 {
-		if err := s.deleteRollupsForMetricTx(ctx, name, tx); err != nil {
+		if s.sqliteStorageV4 {
+			if _, err := s.deleteSQLiteV4PointsTx(ctx, tx, Query{MetricName: name}, nil); err != nil {
+				return Definition{}, err
+			}
+			if _, err := s.deleteSQLiteV4RollupsTx(ctx, tx, Query{MetricName: name}, nil, nil); err != nil {
+				return Definition{}, err
+			}
+		}
+		tables := []string{s.tables.watermarks}
+		if !s.sqliteStorageV4 {
+			tables = append(tables, s.tables.points, s.tables.rollups)
+		}
+		for _, table := range tables {
+			if _, err := tx.ExecContext(ctx,
+				fmt.Sprintf(`DELETE FROM %s WHERE metric_name = %s`, table, s.dialect.placeholder(1)), name,
+			); err != nil {
+				return Definition{}, err
+			}
+		}
+		if err := s.pruneUnusedSQLiteSeries(ctx, tx); err != nil {
 			return Definition{}, err
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		return Definition{}, err
 	}
-	if retentionDays == 0 {
-		_, rawErr := s.deleteRawPoints(name, "", nil)
-		_, hotErr := s.deleteHotRollups(name, "", nil, nil)
-		_, coarseErr := s.deleteCoarseRollupsMatching(name, "", nil)
-		if err := errors.Join(rawErr, hotErr, coarseErr); err != nil {
-			return Definition{}, err
-		}
-	}
+	s.invalidateDefinitionsCache()
 	return s.GetMetric(ctx, name)
 }
 
@@ -808,16 +953,29 @@ func (s *Store) DeleteMetricDataIfDisabled(ctx context.Context, name string) (bo
 	if retentionDays != 0 {
 		return false, nil
 	}
-	if err := s.deleteRollupsForMetricTx(ctx, name, tx); err != nil {
+	if s.sqliteStorageV4 {
+		if _, err := s.deleteSQLiteV4PointsTx(ctx, tx, Query{MetricName: name}, nil); err != nil {
+			return false, err
+		}
+		if _, err := s.deleteSQLiteV4RollupsTx(ctx, tx, Query{MetricName: name}, nil, nil); err != nil {
+			return false, err
+		}
+	}
+	tables := []string{s.tables.watermarks}
+	if !s.sqliteStorageV4 {
+		tables = append(tables, s.tables.points, s.tables.rollups)
+	}
+	for _, table := range tables {
+		if _, err := tx.ExecContext(ctx,
+			fmt.Sprintf(`DELETE FROM %s WHERE metric_name = %s`, table, s.dialect.placeholder(1)), name,
+		); err != nil {
+			return false, err
+		}
+	}
+	if err := s.pruneUnusedSQLiteSeries(ctx, tx); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(); err != nil {
-		return false, err
-	}
-	_, rawErr := s.deleteRawPoints(name, "", nil)
-	_, hotErr := s.deleteHotRollups(name, "", nil, nil)
-	_, coarseErr := s.deleteCoarseRollupsMatching(name, "", nil)
-	if err := errors.Join(rawErr, hotErr, coarseErr); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -825,7 +983,7 @@ func (s *Store) DeleteMetricDataIfDisabled(ctx context.Context, name string) (bo
 
 // DeleteEntity deletes all raw and rollup data for one entity across every metric.
 //
-// DeleteEntity 删除某个实体在所有指标下的 rollup 数据。
+// DeleteEntity 删除某个实体在所有指标下的原始点和 rollup 数据。
 func (s *Store) DeleteEntity(ctx context.Context, entityID string) (int64, error) {
 	if err := s.ensureOpen(); err != nil {
 		return 0, err
@@ -833,36 +991,51 @@ func (s *Store) DeleteEntity(ctx context.Context, entityID string) (int64, error
 	if strings.TrimSpace(entityID) == "" {
 		return 0, fmt.Errorf("%w: entity id is required", ErrInvalidArgument)
 	}
-	s.retentionMu.Lock()
-	defer s.retentionMu.Unlock()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	res, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %s WHERE series_id IN (SELECT id FROM %s WHERE entity_id = %s)`, s.tables.rollups, s.tables.series, s.dialect.placeholder(1)), entityID)
-	if err != nil {
-		return 0, err
+	var total int64
+	if s.sqliteStorageV4 {
+		n, err := s.deleteSQLiteV4PointsTx(ctx, tx, Query{EntityID: entityID}, nil)
+		if err != nil {
+			return total, err
+		}
+		total += n
+		n, err = s.deleteSQLiteV4RollupsTx(ctx, tx, Query{EntityID: entityID}, nil, nil)
+		if err != nil {
+			return total, err
+		}
+		total += n
 	}
-	rollups, err := res.RowsAffected()
-	if err != nil {
-		return 0, err
+	var tables []string
+	if !s.sqliteStorageV4 {
+		tables = append(tables, s.tables.points, s.tables.rollups)
+	}
+	for _, table := range tables {
+		where := "entity_id = " + s.dialect.placeholder(1)
+		n, err := s.deleteRows(ctx, tx, table, where, entityID)
+		if err != nil {
+			return total, err
+		}
+		total += n
+	}
+	if err := s.pruneUnusedSQLiteSeries(ctx, tx); err != nil {
+		return total, err
 	}
 	if err := tx.Commit(); err != nil {
-		return rollups, err
+		return total, err
 	}
-	raw, rawErr := s.deleteRawPoints("", entityID, nil)
-	hot, hotErr := s.deleteHotRollups("", entityID, nil, nil)
-	_, coarseErr := s.deleteCoarseRollupsMatching("", entityID, nil)
-	return rollups + raw + hot, errors.Join(rawErr, hotErr, coarseErr)
+	return total, nil
 }
 
 // DeleteSeries deletes raw and rollup data matching a query-shaped series filter.
 // MetricName is required; EntityID and Tags are optional, so callers can delete
 // one task tag across all agents or one tagged series for a single agent.
 //
-// DeleteSeries 删除匹配查询式序列过滤条件的 rollup 数据。MetricName 必填；
+// DeleteSeries 删除匹配查询式序列过滤条件的原始点和 rollup 数据。MetricName 必填；
 // EntityID 和 Tags 可选，因此调用方可以删除所有 agent 的某个 task 标签，或删除
 // 单个 agent 的某条带标签序列。
 func (s *Store) DeleteSeries(ctx context.Context, filter Query) (int64, error) {
@@ -872,50 +1045,64 @@ func (s *Store) DeleteSeries(ctx context.Context, filter Query) (int64, error) {
 	if strings.TrimSpace(filter.MetricName) == "" {
 		return 0, fmt.Errorf("%w: metric name is required", ErrInvalidArgument)
 	}
-	s.retentionMu.Lock()
-	defer s.retentionMu.Unlock()
-	return s.deleteSeries(ctx, filter)
-}
-
-func (s *Store) deleteSeries(ctx context.Context, filter Query) (int64, error) {
+	if s.sqlitePingMerged && filter.MetricName == sqliteVirtualPingLossMetric {
+		filter.MetricName = sqliteMergedPingLatencyMetric
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	args := []any{filter.MetricName}
-	parts := []string{"metric_name = " + s.dialect.placeholder(1)}
-	if strings.TrimSpace(filter.EntityID) != "" {
-		args = append(args, filter.EntityID)
-		parts = append(parts, "entity_id = "+s.dialect.placeholder(len(args)))
+	var total int64
+	if s.sqliteStorageV4 {
+		n, err := s.deleteSQLiteV4PointsTx(ctx, tx, filter, nil)
+		if err != nil {
+			return total, err
+		}
+		total += n
+		n, err = s.deleteSQLiteV4RollupsTx(ctx, tx, filter, nil, nil)
+		if err != nil {
+			return total, err
+		}
+		total += n
 	}
-	for _, k := range sortedKeys(filter.Tags) {
-		args = append(args, filter.Tags[k])
-		parts = append(parts, s.dialect.jsonExtractEquals("tags", k, s.dialect.placeholder(len(args))))
+	var tables []string
+	if !s.sqliteStorageV4 {
+		tables = append(tables, s.tables.points, s.tables.rollups)
 	}
-	res, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %s WHERE series_id IN (SELECT id FROM %s WHERE %s)`, s.tables.rollups, s.tables.series, strings.Join(parts, " AND ")), args...)
-	if err != nil {
-		return 0, err
+	for _, table := range tables {
+		args := []any{filter.MetricName}
+		parts := []string{"metric_name = " + s.dialect.placeholder(1)}
+		if strings.TrimSpace(filter.EntityID) != "" {
+			args = append(args, filter.EntityID)
+			parts = append(parts, "entity_id = "+s.dialect.placeholder(len(args)))
+		}
+		for _, k := range sortedKeys(filter.Tags) {
+			args = append(args, filter.Tags[k])
+			parts = append(parts, s.dialect.jsonExtractEquals("tags", k, s.dialect.placeholder(len(args))))
+		}
+		n, err := s.deleteRows(ctx, tx, table, strings.Join(parts, " AND "), args...)
+		if err != nil {
+			return total, err
+		}
+		total += n
 	}
-	rollups, err := res.RowsAffected()
-	if err != nil {
-		return 0, err
+	if strings.TrimSpace(filter.EntityID) == "" && len(filter.Tags) == 0 {
+		if _, err := tx.ExecContext(ctx,
+			fmt.Sprintf(`DELETE FROM %s WHERE metric_name = %s`, s.tables.watermarks, s.dialect.placeholder(1)),
+			filter.MetricName,
+		); err != nil {
+			return total, err
+		}
+	}
+	if err := s.pruneUnusedSQLiteSeries(ctx, tx); err != nil {
+		return total, err
 	}
 	if err := tx.Commit(); err != nil {
-		return rollups, err
+		return total, err
 	}
-	raw, rawErr := s.deleteRawPoints(filter.MetricName, filter.EntityID, filter.Tags)
-	hot, hotErr := s.deleteHotRollups(filter.MetricName, filter.EntityID, filter.Tags, nil)
-	_, coarseErr := s.deleteCoarseRollupsMatching(filter.MetricName, filter.EntityID, filter.Tags)
-	return rollups + raw + hot, errors.Join(rawErr, hotErr, coarseErr)
-}
-
-// Write stores one metric point.
-//
-// Write 写入单个采样点。
-func (s *Store) Write(ctx context.Context, point Point) error {
-	return s.WriteBatch(ctx, []Point{point})
+	return total, nil
 }
 
 // writeBatch writes one chunk of metric points through an executor.
@@ -928,11 +1115,20 @@ func (s *Store) WriteBatch(ctx context.Context, points []Point) error {
 	if len(points) == 0 {
 		return nil
 	}
+	if s.sqlitePingMerged {
+		physical := make([]Point, 0, len(points))
+		for _, point := range points {
+			if point.MetricName != sqliteVirtualPingLossMetric {
+				physical = append(physical, point)
+			}
+		}
+		points = physical
+		if len(points) == 0 {
+			return nil
+		}
+	}
 	s.retentionMu.RLock()
 	defer s.retentionMu.RUnlock()
-	if err := s.ensureOpen(); err != nil {
-		return err
-	}
 	points, err := s.filterDisabledMetricPoints(ctx, points)
 	if err != nil {
 		return err
@@ -940,17 +1136,28 @@ func (s *Store) WriteBatch(ctx context.Context, points []Point) error {
 	if len(points) == 0 {
 		return nil
 	}
-	s.ingestMu.Lock()
-	defer s.ingestMu.Unlock()
-	prepared, err := prepareMetricPoints(points)
+	const batchSize = 1000
+	// A single chunk is one statement; send it directly. Multiple chunks are
+	// wrapped in one transaction so the batch is all-or-nothing rather than
+	// leaving earlier chunks committed when a later one fails.
+	if len(points) <= batchSize {
+		return s.writeBatch(ctx, s.db, points)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	rebuild, err := s.writeRawPoints(ctx, prepared)
-	if err != nil {
-		return err
+	defer func() { _ = tx.Rollback() }()
+	for i := 0; i < len(points); i += batchSize {
+		end := i + batchSize
+		if end > len(points) {
+			end = len(points)
+		}
+		if err := s.writeBatch(ctx, tx, points[i:end]); err != nil {
+			return err
+		}
 	}
-	return s.writePreparedHotRollups(ctx, prepared, time.Now().UTC(), rebuild)
+	return tx.Commit()
 }
 
 // filterDisabledMetricPoints rejects points without a definition and drops
@@ -958,31 +1165,30 @@ func (s *Store) WriteBatch(ctx context.Context, points []Point) error {
 // truth for a metric's retention and lifecycle, so accepting an unknown name
 // would create data that compaction and retention cleanup cannot manage.
 func (s *Store) filterDisabledMetricPoints(ctx context.Context, points []Point) ([]Point, error) {
-	retentions, err := s.metricRetentions(ctx, false)
+	definitions, _, err := s.loadDefinitionsCached(ctx)
 	if err != nil {
 		return nil, err
 	}
-	// Re-read once before rejecting an unknown name: it may have been defined
-	// through another Store within the cache TTL.
-	for _, point := range points {
-		if _, ok := retentions[point.MetricName]; !ok {
-			if retentions, err = s.metricRetentions(ctx, true); err != nil {
-				return nil, err
-			}
-			break
-		}
-	}
 	filtered := make([]Point, 0, len(points))
 	for _, point := range points {
-		retentionDays, ok := retentions[point.MetricName]
+		def, ok := definitions[point.MetricName]
 		if !ok {
 			return nil, fmt.Errorf("%w: metric %q", ErrNotFound, point.MetricName)
 		}
-		if retentionDays > 0 {
+		if def.RetentionDays > 0 {
 			filtered = append(filtered, point)
 		}
 	}
 	return filtered, nil
+}
+
+// execer is satisfied by both *sql.DB and *sql.Tx, letting writeBatch run either
+// standalone or inside the batch transaction.
+//
+// execer 同时由 *sql.DB 和 *sql.Tx 满足，使 writeBatch 既可独立执行，
+// 也可在批量事务中执行。
+type execer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 }
 
 // querier is satisfied by both *sql.DB and *sql.Tx, letting read helpers run
@@ -998,9 +1204,101 @@ func (s *Store) filterDisabledMetricPoints(ctx context.Context, points []Point) 
 // 发起读取会永远等待事务已占用的那个连接，造成死锁。
 type querier interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
-// Query loads exact raw samples from the fixed ten-minute memory window.
+type queryExecer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// deleteRows preserves RowsAffected semantics for SQLite V3 compatibility
+// views. SQLite excludes INSTEAD OF trigger changes from RowsAffected, so count
+// the exact same predicate inside the owning transaction before deleting.
+func (s *Store) deleteRows(ctx context.Context, q queryExecer, table, where string, args ...any) (int64, error) {
+	var count int64
+	countedView := s.cfg.Driver == DriverSQLite && s.sqliteStorageV3 &&
+		(table == s.tables.points || table == s.tables.rollups)
+	if countedView {
+		if err := q.QueryRowContext(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM %s WHERE %s`, table, where), args...).Scan(&count); err != nil {
+			return 0, err
+		}
+	}
+	result, err := q.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %s WHERE %s`, table, where), args...)
+	if err != nil {
+		return 0, err
+	}
+	if countedView {
+		return count, nil
+	}
+	return result.RowsAffected()
+}
+
+func (s *Store) pruneUnusedSQLiteSeries(ctx context.Context, q queryExecer) error {
+	if s.cfg.Driver != DriverSQLite || !s.sqliteStorageV3 {
+		return nil
+	}
+	blockPredicate := ""
+	if s.sqliteStorageV4 {
+		blockPredicate = fmt.Sprintf(
+			" AND NOT EXISTS (SELECT 1 FROM %s WHERE %s.series_id = %s.id) AND NOT EXISTS (SELECT 1 FROM %s WHERE %s.series_id = %s.id)",
+			s.tables.pointBlocks, s.tables.pointBlocks, s.tables.series,
+			s.tables.rollupBlocks, s.tables.rollupBlocks, s.tables.series,
+		)
+	}
+	_, err := q.ExecContext(ctx, fmt.Sprintf(
+		`DELETE FROM %s WHERE NOT EXISTS (SELECT 1 FROM %s WHERE %s.series_id = %s.id)
+		 AND NOT EXISTS (SELECT 1 FROM %s WHERE %s.series_id = %s.id)%s`,
+		s.tables.series, s.tables.pointValues, s.tables.pointValues, s.tables.series,
+		s.tables.rollupValues, s.tables.rollupValues, s.tables.series, blockPredicate,
+	))
+	return err
+}
+
+// writeBatch writes one chunk of metric points through an executor.
+//
+// writeBatch 使用给定执行器写入一批采样点。
+func (s *Store) writeBatch(ctx context.Context, ex execer, points []Point) error {
+	args := make([]any, 0, len(points)*8)
+	now := time.Now().UTC().UnixNano()
+	for i, point := range points {
+		if err := point.Validate(); err != nil {
+			return fmt.Errorf("point %d (metric %q, entity %q): %w", i, point.MetricName, point.EntityID, err)
+		}
+		point = point.normalized()
+		// tagsFingerprint returns the canonical tag JSON too, so the tags column
+		// reuses it rather than encoding the map a second time.
+		tagsHash, tags, err := tagsFingerprint(point.Tags)
+		if err != nil {
+			return err
+		}
+		labels, err := encodeMap(point.Labels)
+		if err != nil {
+			return err
+		}
+		args = append(args, point.MetricName, point.EntityID, tagsHash, point.Timestamp.UnixNano(), point.Value, tags, labels, now)
+	}
+	_, err := ex.ExecContext(ctx, s.pointUpsertSQL(len(points)), args...)
+	return err
+}
+
+func (s *Store) pointUpsertSQL(rowCount int) string {
+	if s.cfg.Driver == DriverSQLite && s.sqliteStorageV3 {
+		return buildInsertPointsSQL(s.tables.points, sqliteDialect{}, rowCount, "")
+	}
+	return s.dialect.upsertPointSQL(s.tables, rowCount)
+}
+
+func (s *Store) rollupUpsertSQL() string {
+	if s.cfg.Driver == DriverSQLite && s.sqliteStorageV3 {
+		return buildUpsertRollupSQL(s.tables.rollups, sqliteDialect{}, "")
+	}
+	return s.dialect.upsertRollupSQL(s.tables)
+}
+
+// Query loads raw metric points matching a query.
+//
+// Query 按条件查询原始采样点。
 func (s *Store) Query(ctx context.Context, query Query) ([]Point, error) {
 	if err := s.ensureOpen(); err != nil {
 		return nil, err
@@ -1009,47 +1307,72 @@ func (s *Store) Query(ctx context.Context, query Query) ([]Point, error) {
 		return nil, err
 	}
 	query = query.normalized()
-	return s.queryRawPoints(ctx, query)
-}
+	virtualLoss := s.sqlitePingMerged && query.MetricName == sqliteVirtualPingLossMetric
+	if virtualLoss {
+		query.MetricName = sqliteMergedPingLatencyMetric
+	}
+	if s.sqliteStorageV4 {
+		points, err := s.querySQLiteV4Snapshot(ctx, query)
+		if err != nil || !virtualLoss {
+			return points, err
+		}
+		return restoreVirtualPingLossPoints(points), nil
+	}
+	where, args := s.buildWhere(query)
+	order := "ASC"
+	if query.Order == OrderDesc {
+		order = "DESC"
+	}
 
-// QueryBatch loads exact raw samples for multiple metrics with one scan of the
-// in-memory raw store.
-func (s *Store) QueryBatch(ctx context.Context, query BatchQuery) (map[string][]Point, error) {
-	if err := s.ensureOpen(); err != nil {
+	sqlText := fmt.Sprintf(`SELECT metric_name, entity_id, ts_nano, value, tags, labels FROM %s WHERE %s ORDER BY ts_nano %s`,
+		s.tables.points, where, order)
+	// Tag filtering is now pushed into buildWhere, so paging always runs in SQL.
+	if query.Limit > 0 {
+		args = append(args, query.Limit)
+		sqlText += " LIMIT " + s.dialect.placeholder(len(args))
+	}
+	if query.Offset > 0 {
+		args = append(args, query.Offset)
+		sqlText += " OFFSET " + s.dialect.placeholder(len(args))
+	}
+
+	rows, err := s.reader().QueryContext(ctx, sqlText, args...)
+	if err != nil {
 		return nil, err
 	}
-	if err := query.Validate(); err != nil {
+	defer rows.Close()
+
+	var out []Point
+	for rows.Next() {
+		var p Point
+		var ts int64
+		var rawTags, rawLabels any
+		if err := rows.Scan(&p.MetricName, &p.EntityID, &ts, &p.Value, &rawTags, &rawLabels); err != nil {
+			return nil, err
+		}
+		p.Timestamp = time.Unix(0, ts).UTC()
+		p.Tags, err = decodeMap(rawTags)
+		if err != nil {
+			return nil, err
+		}
+		p.Labels, err = decodeMap(rawLabels)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	return s.queryRawPointsBatch(ctx, query.normalized())
+	if virtualLoss {
+		return restoreVirtualPingLossPoints(out), nil
+	}
+	return out, nil
 }
 
-// CountEntities returns the number of distinct entities registered for the
-// selected metrics. It reads the series dictionary, not a time range, so it is
-// a cheap upper bound used to divide an all-client point budget.
-func (s *Store) CountEntities(ctx context.Context, metricNames []string) (int, error) {
-	if err := s.ensureOpen(); err != nil {
-		return 0, err
-	}
-	if len(metricNames) == 0 {
-		return 0, nil
-	}
-	args := make([]any, 0, len(metricNames))
-	placeholders := make([]string, 0, len(metricNames))
-	for _, name := range metricNames {
-		args = append(args, name)
-		placeholders = append(placeholders, s.dialect.placeholder(len(args)))
-	}
-	var count int
-	err := s.reader().QueryRowContext(ctx, fmt.Sprintf(
-		"SELECT COUNT(DISTINCT entity_id) FROM %s WHERE metric_name IN (%s)",
-		s.tables.series, strings.Join(placeholders, ", "),
-	), args...).Scan(&count)
-	return count, err
-}
-
-// EntityIDs returns distinct entity ids that have exact in-memory samples or
-// persisted/hot rollups.
+// EntityIDs returns distinct entity ids that have raw or rollup data matching a query.
+//
+// EntityIDs 返回在原始点或 rollup 中匹配查询条件的实体 ID。
 func (s *Store) EntityIDs(ctx context.Context, query Query) ([]string, error) {
 	if err := s.ensureOpen(); err != nil {
 		return nil, err
@@ -1058,96 +1381,224 @@ func (s *Store) EntityIDs(ctx context.Context, query Query) ([]string, error) {
 		return nil, err
 	}
 	query = query.normalized()
-	rawIDs, err := s.rawEntityIDs(ctx, query)
-	if err != nil {
-		return nil, err
+	if s.sqlitePingMerged && query.MetricName == sqliteVirtualPingLossMetric {
+		query.MetricName = sqliteMergedPingLatencyMetric
 	}
-	seen := make(map[string]struct{}, len(rawIDs))
-	for _, entityID := range rawIDs {
-		seen[entityID] = struct{}{}
+	if s.sqliteStorageV4 {
+		return s.sqliteV4EntityIDs(ctx, query)
 	}
-	s.rollupViewMu.RLock()
-	defer s.rollupViewMu.RUnlock()
 
-	args := []any{query.MetricName, bucketStartMillis(query.Start.UnixMilli(), time.Minute.Milliseconds()), query.End.UnixMilli()}
-	parts := []string{
-		"s.metric_name = " + s.dialect.placeholder(1),
-		"r.bucket_milli >= " + s.dialect.placeholder(2),
-		"r.bucket_milli <= " + s.dialect.placeholder(3),
+	pointsWhere, args := s.buildWhere(query)
+	rollupArgsStart := len(args)
+	rollupArgs := []any{query.MetricName, query.Start.UnixNano(), query.End.UnixNano()}
+	rollupParts := []string{
+		"metric_name = " + s.dialect.placeholder(rollupArgsStart+1),
+		"bucket_nano >= " + s.dialect.placeholder(rollupArgsStart+2),
+		"bucket_nano <= " + s.dialect.placeholder(rollupArgsStart+3),
 	}
 	if strings.TrimSpace(query.EntityID) != "" {
-		args = append(args, query.EntityID)
-		parts = append(parts, "s.entity_id = "+s.dialect.placeholder(len(args)))
+		rollupArgs = append(rollupArgs, query.EntityID)
+		rollupParts = append(rollupParts, "entity_id = "+s.dialect.placeholder(rollupArgsStart+len(rollupArgs)))
 	}
 	for _, k := range sortedKeys(query.Tags) {
-		args = append(args, query.Tags[k])
-		parts = append(parts, s.dialect.jsonExtractEquals("s.tags", k, s.dialect.placeholder(len(args))))
+		rollupArgs = append(rollupArgs, query.Tags[k])
+		rollupParts = append(rollupParts, s.dialect.jsonExtractEquals("tags", k, s.dialect.placeholder(rollupArgsStart+len(rollupArgs))))
 	}
-	sqlText := fmt.Sprintf(`SELECT DISTINCT s.entity_id FROM %s r JOIN %s s ON s.id = r.series_id JOIN %s d ON d.id = r.resolution_id WHERE %s AND d.resolution_milli = %s ORDER BY s.entity_id ASC`, s.tables.rollups, s.tables.series, s.tables.resolutions, strings.Join(parts, " AND "), s.dialect.placeholder(len(args)+1))
-	args = append(args, time.Minute.Milliseconds())
+	args = append(args, rollupArgs...)
+
+	sqlText := fmt.Sprintf(`SELECT DISTINCT entity_id FROM (
+SELECT entity_id FROM %s WHERE %s
+UNION
+SELECT entity_id FROM %s WHERE %s
+) AS metric_entities ORDER BY entity_id ASC`,
+		s.tables.points, pointsWhere,
+		s.tables.rollups, strings.Join(rollupParts, " AND "),
+	)
 	rows, err := s.reader().QueryContext(ctx, sqlText, args...)
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
+
+	var out []string
 	for rows.Next() {
 		var entityID string
 		if err := rows.Scan(&entityID); err != nil {
 			return nil, err
 		}
 		if entityID != "" {
-			seen[entityID] = struct{}{}
+			out = append(out, entityID)
 		}
 	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return nil, err
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	hot, err := s.hotRollupRows(query.MetricName, query.EntityID, query.Tags, query.Start, query.End, false)
-	if err != nil {
-		return nil, err
-	}
-	for _, row := range hot {
-		seen[row.entityID] = struct{}{}
-	}
-	out := make([]string, 0, len(seen))
-	for entityID := range seen {
-		out = append(out, entityID)
-	}
-	sort.Strings(out)
-	return out, nil
+	return out, rows.Err()
 }
 
-// Latest loads the newest points for a metric and entity.
-//
-// Latest 查询某指标和实体的最新采样点。
-func (s *Store) Latest(ctx context.Context, metricName, entityID string, limit int) ([]Point, error) {
+// AllEntityIDs returns every entity that still owns raw or rollup data.
+func (s *Store) AllEntityIDs(ctx context.Context) ([]string, error) {
 	if err := s.ensureOpen(); err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(metricName) == "" {
-		return nil, fmt.Errorf("%w: metric name is required", ErrInvalidArgument)
+	var sqlText string
+	if s.sqliteStorageV3 {
+		sqlText = fmt.Sprintf(`SELECT DISTINCT entity_id FROM %s ORDER BY entity_id ASC`, s.tables.series)
+	} else {
+		sqlText = fmt.Sprintf(`SELECT entity_id FROM (
+			SELECT entity_id FROM %s
+			UNION
+			SELECT entity_id FROM %s
+		) AS metric_entities ORDER BY entity_id ASC`, s.tables.points, s.tables.rollups)
 	}
-	if strings.TrimSpace(entityID) == "" {
-		return nil, fmt.Errorf("%w: entity id is required", ErrInvalidArgument)
+	rows, err := s.reader().QueryContext(ctx, sqlText)
+	if err != nil {
+		return nil, err
 	}
-	if limit <= 0 {
-		limit = 1
+	defer rows.Close()
+	var result []string
+	for rows.Next() {
+		var entityID string
+		if err := rows.Scan(&entityID); err != nil {
+			return nil, err
+		}
+		if entityID != "" {
+			result = append(result, entityID)
+		}
 	}
-	return s.Query(ctx, Query{
-		MetricName: metricName,
-		EntityID:   entityID,
-		Start:      time.Unix(0, 0),
-		End:        time.Now().UTC(),
-		Order:      OrderDesc,
-		Limit:      limit,
-	})
+	return result, rows.Err()
 }
 
-// LatestBefore returns the newest raw point or rollup representative before an
-// exclusive boundary. The active in-memory minute is included.
+// MetricTagValues returns the distinct non-empty values of one tag on a metric.
+func (s *Store) MetricTagValues(ctx context.Context, metricName, tagName string) ([]string, error) {
+	if err := s.ensureOpen(); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(metricName) == "" || strings.TrimSpace(tagName) == "" {
+		return nil, fmt.Errorf("%w: metric and tag names are required", ErrInvalidArgument)
+	}
+	for _, r := range tagName {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '_' {
+			return nil, fmt.Errorf("%w: invalid tag name", ErrInvalidArgument)
+		}
+	}
+
+	var expression string
+	switch s.cfg.Driver {
+	case DriverSQLite:
+		expression = fmt.Sprintf("json_extract(tags, '$.%s')", tagName)
+	case DriverMySQL:
+		expression = fmt.Sprintf("JSON_UNQUOTE(JSON_EXTRACT(tags, '$.%s'))", tagName)
+	case DriverPostgreSQL:
+		expression = fmt.Sprintf("tags ->> '%s'", tagName)
+	default:
+		return nil, fmt.Errorf("%w: unsupported driver %q", ErrInvalidArgument, s.cfg.Driver)
+	}
+
+	placeholder := s.dialect.placeholder(1)
+	var sqlText string
+	var args []any
+	if s.sqliteStorageV3 {
+		sqlText = fmt.Sprintf(`SELECT DISTINCT %s AS tag_value FROM %s
+			WHERE metric_name = %s AND %s IS NOT NULL AND %s <> ''
+			ORDER BY tag_value ASC`, expression, s.tables.series, placeholder, expression, expression)
+		args = []any{metricName}
+	} else {
+		secondPlaceholder := s.dialect.placeholder(2)
+		sqlText = fmt.Sprintf(`SELECT DISTINCT tag_value FROM (
+			SELECT %s AS tag_value FROM %s WHERE metric_name = %s
+			UNION
+			SELECT %s AS tag_value FROM %s WHERE metric_name = %s
+		) AS metric_tags WHERE tag_value IS NOT NULL AND tag_value <> '' ORDER BY tag_value ASC`,
+			expression, s.tables.points, placeholder,
+			expression, s.tables.rollups, secondPlaceholder)
+		args = []any{metricName, metricName}
+	}
+	rows, err := s.reader().QueryContext(ctx, sqlText, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []string
+	for rows.Next() {
+		var value string
+		if err := rows.Scan(&value); err != nil {
+			return nil, err
+		}
+		result = append(result, value)
+	}
+	return result, rows.Err()
+}
+
+// EntityTagValue identifies one metric series by its entity and one tag value.
+type EntityTagValue struct {
+	EntityID string
+	TagValue string
+}
+
+// MetricEntityTagValues returns distinct entity/tag pairs for one metric.
+func (s *Store) MetricEntityTagValues(ctx context.Context, metricName, tagName string) ([]EntityTagValue, error) {
+	if err := s.ensureOpen(); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(metricName) == "" || strings.TrimSpace(tagName) == "" {
+		return nil, fmt.Errorf("%w: metric and tag names are required", ErrInvalidArgument)
+	}
+	for _, r := range tagName {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '_' {
+			return nil, fmt.Errorf("%w: invalid tag name", ErrInvalidArgument)
+		}
+	}
+
+	var expression string
+	switch s.cfg.Driver {
+	case DriverSQLite:
+		expression = fmt.Sprintf("json_extract(tags, '$.%s')", tagName)
+	case DriverMySQL:
+		expression = fmt.Sprintf("JSON_UNQUOTE(JSON_EXTRACT(tags, '$.%s'))", tagName)
+	case DriverPostgreSQL:
+		expression = fmt.Sprintf("tags ->> '%s'", tagName)
+	default:
+		return nil, fmt.Errorf("%w: unsupported driver %q", ErrInvalidArgument, s.cfg.Driver)
+	}
+
+	placeholder := s.dialect.placeholder(1)
+	var sqlText string
+	var args []any
+	if s.sqliteStorageV3 {
+		sqlText = fmt.Sprintf(`SELECT DISTINCT entity_id, %s AS tag_value FROM %s
+			WHERE metric_name = %s AND entity_id <> '' AND %s IS NOT NULL AND %s <> ''
+			ORDER BY entity_id ASC, tag_value ASC`, expression, s.tables.series, placeholder, expression, expression)
+		args = []any{metricName}
+	} else {
+		secondPlaceholder := s.dialect.placeholder(2)
+		sqlText = fmt.Sprintf(`SELECT DISTINCT entity_id, tag_value FROM (
+			SELECT entity_id, %s AS tag_value FROM %s WHERE metric_name = %s
+			UNION
+			SELECT entity_id, %s AS tag_value FROM %s WHERE metric_name = %s
+		) AS metric_entity_tags
+		WHERE entity_id <> '' AND tag_value IS NOT NULL AND tag_value <> ''
+		ORDER BY entity_id ASC, tag_value ASC`,
+			expression, s.tables.points, placeholder,
+			expression, s.tables.rollups, secondPlaceholder)
+		args = []any{metricName, metricName}
+	}
+	rows, err := s.reader().QueryContext(ctx, sqlText, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []EntityTagValue
+	for rows.Next() {
+		var pair EntityTagValue
+		if err := rows.Scan(&pair.EntityID, &pair.TagValue); err != nil {
+			return nil, err
+		}
+		result = append(result, pair)
+	}
+	return result, rows.Err()
+}
+
+// LatestBefore returns the newest retained point before an exclusive boundary.
+// It checks both indexed raw points and rollup last-values so callers do not
+// need to scan and aggregate an entire retention window to restore a counter.
 func (s *Store) LatestBefore(ctx context.Context, metricName, entityID string, before time.Time) (Point, bool, error) {
 	if err := s.ensureOpen(); err != nil {
 		return Point{}, false, err
@@ -1161,27 +1612,125 @@ func (s *Store) LatestBefore(ctx context.Context, metricName, entityID string, b
 	if before.IsZero() {
 		return Point{}, false, fmt.Errorf("%w: before time is required", ErrInvalidArgument)
 	}
+	virtualLoss := s.sqlitePingMerged && metricName == sqliteVirtualPingLossMetric
+	if virtualLoss {
+		metricName = sqliteMergedPingLatencyMetric
+	}
 
-	latestRows, err := s.Query(ctx, Query{MetricName: metricName, EntityID: entityID, Start: time.Unix(0, 0), End: before.Add(-time.Nanosecond), Order: OrderDesc, Limit: 1})
-	if err != nil {
-		return Point{}, false, err
-	}
+	beforeNano := before.UTC().UnixNano()
 	var latest Point
-	found := len(latestRows) > 0
+	var err error
+	found := false
+	if s.sqliteStorageV4 && beforeNano > math.MinInt64 {
+		points, queryErr := s.querySQLiteV4Snapshot(ctx, Query{
+			MetricName: metricName,
+			EntityID:   entityID,
+			Start:      time.Unix(0, math.MinInt64).UTC(),
+			End:        time.Unix(0, beforeNano-1).UTC(),
+			Order:      OrderDesc,
+			Limit:      1,
+		})
+		if queryErr != nil {
+			return Point{}, false, queryErr
+		}
+		if len(points) > 0 {
+			latest = points[0]
+			found = true
+		}
+	}
+	if !s.sqliteStorageV4 {
+		rawSQL := fmt.Sprintf(
+			`SELECT metric_name, entity_id, ts_nano, value, tags, labels FROM %s
+		 WHERE metric_name = %s AND entity_id = %s AND ts_nano < %s
+		 ORDER BY ts_nano DESC LIMIT 1`,
+			s.tables.points, s.dialect.placeholder(1), s.dialect.placeholder(2), s.dialect.placeholder(3),
+		)
+		var rawTags, rawLabels any
+		var rawNano int64
+		err = s.reader().QueryRowContext(ctx, rawSQL, metricName, entityID, beforeNano).Scan(
+			&latest.MetricName, &latest.EntityID, &rawNano, &latest.Value, &rawTags, &rawLabels,
+		)
+		if err == nil {
+			latest.Timestamp = time.Unix(0, rawNano).UTC()
+			latest.Tags, err = decodeMap(rawTags)
+			if err != nil {
+				return Point{}, false, err
+			}
+			latest.Labels, err = decodeMap(rawLabels)
+			if err != nil {
+				return Point{}, false, err
+			}
+			found = true
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return Point{}, false, err
+		}
+	}
 	if found {
-		latest = latestRows[0]
+		rawCutoff := s.cfg.RollupPolicy.rawCutoff(before)
+		if rawCutoff.IsZero() || !latest.Timestamp.Before(rawCutoff) {
+			if virtualLoss {
+				latest = virtualPingLossPoint(latest)
+			}
+			return latest, true, nil
+		}
 	}
-	rollup, rollupFound, err := s.latestRollupBefore(ctx, metricName, entityID, before)
-	if err != nil {
-		return Point{}, false, err
+
+	for _, tier := range s.cfg.RollupPolicy.Tiers {
+		if s.sqliteStorageV4 {
+			candidate, ok, queryErr := s.latestSQLiteV4RollupBefore(ctx, s.reader(), metricName, entityID, tier.Interval.Nanoseconds(), beforeNano)
+			if queryErr != nil {
+				return Point{}, false, queryErr
+			}
+			if ok && (!found || candidate.Timestamp.After(latest.Timestamp)) {
+				latest = candidate
+				found = true
+			}
+			continue
+		}
+		rollupSQL := fmt.Sprintf(
+			`SELECT tags, last_val, last_ts FROM %s
+			 WHERE metric_name = %s AND entity_id = %s AND resolution_nano = %s AND last_ts < %s
+			 ORDER BY last_ts DESC LIMIT 1`,
+			s.tables.rollups, s.dialect.placeholder(1), s.dialect.placeholder(2),
+			s.dialect.placeholder(3), s.dialect.placeholder(4),
+		)
+		var tags any
+		var value float64
+		var timestamp int64
+		err = s.reader().QueryRowContext(ctx, rollupSQL, metricName, entityID, tier.Interval.Nanoseconds(), beforeNano).Scan(
+			&tags, &value, &timestamp,
+		)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return Point{}, false, err
+		}
+		if found && timestamp <= latest.Timestamp.UnixNano() {
+			continue
+		}
+		decodedTags, err := decodeMap(tags)
+		if err != nil {
+			return Point{}, false, err
+		}
+		latest = Point{
+			MetricName: metricName,
+			EntityID:   entityID,
+			Timestamp:  time.Unix(0, timestamp).UTC(),
+			Value:      value,
+			Tags:       decodedTags,
+		}
+		found = true
 	}
-	if rollupFound && (!found || rollup.Timestamp.After(latest.Timestamp)) {
-		latest, found = rollup, true
+	if found && virtualLoss {
+		latest = virtualPingLossPoint(latest)
 	}
 	return latest, found, nil
 }
 
-// Aggregate computes bucketed aggregates from retained raw samples.
+// Aggregate computes bucketed aggregates from raw points.
+//
+// Aggregate 对原始点执行分桶聚合，能下推到 SQL 的聚合会优先下推。
 func (s *Store) Aggregate(ctx context.Context, query AggregateQuery) ([]AggregatePoint, error) {
 	if err := s.ensureOpen(); err != nil {
 		return nil, err
@@ -1189,6 +1738,21 @@ func (s *Store) Aggregate(ctx context.Context, query AggregateQuery) ([]Aggregat
 	if err := query.Validate(); err != nil {
 		return nil, err
 	}
+	virtualLoss := s.sqlitePingMerged && query.MetricName == sqliteVirtualPingLossMetric
+	if virtualLoss {
+		query.MetricName = sqliteMergedPingLatencyMetric
+		query.Aggregation = pingLossPhysicalAggregation(query.Aggregation)
+	}
+	// Push simple reductions (avg/min/max/sum/count) down to SQL via GROUP BY on
+	// a time bucket so large ranges don't pull every raw point into memory.
+	// Percentiles, first/last and rate need the ordered raw series, so those fall
+	// back to the in-memory aggregator.
+	if valueExpr, ok := sqlAggValueExpr(s.cfg.Driver, query.Aggregation); ok && !s.sqliteStorageV4 {
+		return s.aggregateInSQL(ctx, query, valueExpr)
+	}
+	// In-memory fallback. Strip the embedded raw-point Limit/Offset so the full
+	// series feeds the aggregator; paging is then applied per bucket, matching
+	// the SQL pushdown path's BucketLimit/BucketOffset semantics.
 	rawQuery := query.Query
 	rawQuery.Limit = 0
 	rawQuery.Offset = 0
@@ -1200,15 +1764,21 @@ func (s *Store) Aggregate(ctx context.Context, query AggregateQuery) ([]Aggregat
 	if err != nil {
 		return nil, err
 	}
-	return pageBuckets(buckets, query.BucketLimit, query.BucketOffset), nil
+	buckets = pageBuckets(buckets, query.BucketLimit, query.BucketOffset)
+	if virtualLoss {
+		return restoreVirtualPingLossAggregates(buckets), nil
+	}
+	return buckets, nil
 }
 
 // pageBuckets applies bucket-level paging to an ordered slice of aggregate
 // points. offset buckets are skipped from the front; at most limit buckets are
-// returned (limit <= 0 means no limit).
+// returned (limit <= 0 means no limit). It mirrors the SQL LIMIT/OFFSET applied
+// in aggregateInSQL so both paths page identically.
 //
 // pageBuckets 对有序 AggregatePoint 切片应用桶级分页。它会从前面跳过 offset
-// 个桶，并最多返回 limit 个桶（limit <= 0 表示不限制）。
+// 个桶，并最多返回 limit 个桶（limit <= 0 表示不限制）。它镜像 aggregateInSQL
+// 中应用的 SQL LIMIT/OFFSET，使两条路径的分页行为一致。
 func pageBuckets(buckets []AggregatePoint, limit, offset int) []AggregatePoint {
 	if offset > 0 {
 		if offset >= len(buckets) {
@@ -1222,65 +1792,74 @@ func pageBuckets(buckets []AggregatePoint, limit, offset int) []AggregatePoint {
 	return buckets
 }
 
-// Stats computes summary statistics from persisted and active minute summaries.
-func (s *Store) Stats(ctx context.Context, query Query) (Stats, error) {
-	if err := s.ensureOpen(); err != nil {
-		return Stats{}, err
+// aggregateInSQL computes a bucketed aggregate in the database.
+//
+// aggregateInSQL 使用数据库 GROUP BY 执行可下推的聚合查询。
+func (s *Store) aggregateInSQL(ctx context.Context, query AggregateQuery, valueExpr string) ([]AggregatePoint, error) {
+	q := query.Query.normalized()
+	where, args := s.buildWhere(q)
+	interval := query.Interval.Nanoseconds()
+	// interval is a trusted int64 (validated > 0); inline it so bucket math and
+	// GROUP BY/ORDER BY reference the same expression without extra binds.
+	//
+	// Note: this bucket expression is a computed (non-sargable) value, so the
+	// GROUP BY cannot be served directly by the (metric_name, entity_id,
+	// ts_nano) index — the database still range-scans the rows selected by the
+	// WHERE clause (which IS index-served) and groups them on the fly. That is
+	// fine for typical windows; for very large ranges the cost is the scan, not
+	// the grouping. We keep the raw-timestamp index rather than materializing a
+	// bucket column so writes stay cheap and the bucket size can vary per query.
+	bucketExpr := fmt.Sprintf("(ts_nano - ((ts_nano %% %d) + %d) %% %d)", interval, interval, interval)
+	sqlText := fmt.Sprintf(
+		`SELECT %s AS bucket, metric_name, entity_id, tags_hash, tags, %s AS agg_value, COUNT(*) AS agg_count FROM %s WHERE %s GROUP BY bucket, metric_name, entity_id, tags_hash, tags ORDER BY bucket ASC, metric_name ASC, entity_id ASC, tags_hash ASC`,
+		bucketExpr, valueExpr, s.tables.points, where,
+	)
+	// Page over aggregate buckets (BucketLimit/BucketOffset), not raw points.
+	if query.BucketLimit > 0 {
+		args = append(args, query.BucketLimit)
+		sqlText += " LIMIT " + s.dialect.placeholder(len(args))
 	}
-	if err := query.Validate(); err != nil {
-		return Stats{}, err
+	if query.BucketOffset > 0 {
+		args = append(args, query.BucketOffset)
+		sqlText += " OFFSET " + s.dialect.placeholder(len(args))
 	}
-	query = query.normalized()
-	s.rollupViewMu.RLock()
-	defer s.rollupViewMu.RUnlock()
-	rows, err := s.scanRollupRowsBetween(ctx, query.MetricName, query.EntityID, query.Tags,
-		time.Minute.Milliseconds(), bucketStartMillis(query.Start.UnixMilli(), time.Minute.Milliseconds()), query.End.UnixMilli(), true)
+
+	rows, err := s.reader().QueryContext(ctx, sqlText, args...)
 	if err != nil {
-		return Stats{}, err
+		return nil, err
 	}
-	hot, err := s.hotRollupRows(query.MetricName, query.EntityID, query.Tags, query.Start, query.End, true)
-	if err != nil {
-		return Stats{}, err
-	}
-	rows = append(rows, hot...)
-	if len(rows) == 0 {
-		// No samples in range. Disambiguate from a non-existent metric so the
-		// caller can tell "empty window" apart from "unknown metric".
-		if _, gerr := s.GetMetric(ctx, query.MetricName); errors.Is(gerr, ErrNotFound) {
-			return Stats{}, ErrNotFound
-		} else if gerr != nil {
-			return Stats{}, gerr
+	defer rows.Close()
+
+	out := make([]AggregatePoint, 0)
+	for rows.Next() {
+		var bucket int64
+		var metricName, entityID, tagsHash string
+		var rawTags any
+		var value float64
+		var count int
+		if err := rows.Scan(&bucket, &metricName, &entityID, &tagsHash, &rawTags, &value, &count); err != nil {
+			return nil, err
 		}
-		return Stats{}, ErrNoData
+		_ = tagsHash
+		tags, err := decodeMap(rawTags)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, AggregatePoint{
+			MetricName: metricName,
+			EntityID:   entityID,
+			Bucket:     time.Unix(0, bucket).UTC(),
+			Value:      value,
+			Count:      count,
+			Tags:       tags,
+		})
 	}
-	bucket := newRollupBucket(s.cfg.RollupPolicy.compression())
-	for _, row := range rows {
-		bucket.mergeStored(row.bucketData)
-	}
-	value := func(aggregation Aggregation) float64 {
-		result, _ := bucket.value(aggregation)
-		return result
-	}
-	representatives := representativePoints(query.MetricName, rows)
-	sort.Slice(representatives, func(i, j int) bool { return representatives[i].Timestamp.Before(representatives[j].Timestamp) })
-	return Stats{
-		Count: int(bucket.count), Min: bucket.min, Max: bucket.max,
-		Avg: value(AggAvg), Sum: bucket.sum,
-		P50: value(AggP50), P95: value(AggP95), P99: value(AggP99),
-		First: bucket.firstVal, Last: bucket.lastVal,
-		Rate:  valueFromPoints(representatives, AggRate),
-		Start: fromMillis(bucket.firstTS), End: fromMillis(bucket.lastTS),
-		StdDev: value(AggStdDev),
-	}, nil
+	return out, rows.Err()
 }
 
-func valueFromPoints(points []Point, aggregation Aggregation) float64 {
-	value, _ := aggregateValue(points, aggregation)
-	return value
-}
-
-// DeleteBefore deletes retained raw points and summaries older than a cutoff
-// across every resolution, including matching active in-memory minute buckets.
+// DeleteBefore deletes raw points older than a cutoff.
+//
+// DeleteBefore 删除指定时间之前的原始点，可按指标名限定范围。
 func (s *Store) DeleteBefore(ctx context.Context, metricName string, before time.Time) (int64, error) {
 	if err := s.ensureOpen(); err != nil {
 		return 0, err
@@ -1288,180 +1867,128 @@ func (s *Store) DeleteBefore(ctx context.Context, metricName string, before time
 	if before.IsZero() {
 		return 0, fmt.Errorf("%w: before time is required", ErrInvalidArgument)
 	}
-	s.retentionMu.Lock()
-	defer s.retentionMu.Unlock()
-
-	before = before.UTC()
-	tx, err := s.db.BeginTx(ctx, nil)
+	if s.sqlitePingMerged && metricName == sqliteVirtualPingLossMetric {
+		metricName = sqliteMergedPingLatencyMetric
+	}
+	if s.sqliteStorageV4 {
+		beforeNano := before.UTC().UnixNano()
+		hasPoints, err := s.sqliteV4HasPointsBefore(ctx, metricName, beforeNano)
+		if err != nil {
+			return 0, err
+		}
+		if !hasPoints {
+			return 0, nil
+		}
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return 0, err
+		}
+		defer func() { _ = tx.Rollback() }()
+		deleted, err := s.deleteSQLiteV4PointsTx(ctx, tx, Query{MetricName: metricName}, &beforeNano)
+		if err != nil {
+			return deleted, err
+		}
+		if err := s.pruneUnusedSQLiteSeries(ctx, tx); err != nil {
+			return deleted, err
+		}
+		if err := tx.Commit(); err != nil {
+			return deleted, err
+		}
+		return deleted, nil
+	}
+	args := []any{before.UTC().UnixNano()}
+	where := "ts_nano < " + s.dialect.placeholder(1)
+	if strings.TrimSpace(metricName) != "" {
+		args = append(args, metricName)
+		where += " AND metric_name = " + s.dialect.placeholder(2)
+	}
+	deleted, err := s.deleteRows(ctx, s.db, s.tables.points, where, args...)
 	if err != nil {
 		return 0, err
 	}
-	defer func() { _ = tx.Rollback() }()
-	var deleted int64
-	for _, tier := range s.cfg.RollupPolicy.Tiers {
-		args := []any{tier.Interval.Milliseconds(), bucketStartMillis(before.UnixMilli(), tier.Interval.Milliseconds())}
-		where := "resolution_id IN (SELECT id FROM " + s.tables.resolutions + " WHERE resolution_milli = " + s.dialect.placeholder(1) + ") AND bucket_milli < " + s.dialect.placeholder(2)
-		if strings.TrimSpace(metricName) != "" {
-			args = append(args, metricName)
-			where += " AND series_id IN (SELECT id FROM " + s.tables.series + " WHERE metric_name = " + s.dialect.placeholder(3) + ")"
-		}
-		res, err := tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %s WHERE %s`, s.tables.rollups, where), args...)
-		if err != nil {
-			return 0, err
-		}
-		count, err := res.RowsAffected()
-		if err != nil {
-			return 0, err
-		}
-		deleted += count
+	if err := s.pruneUnusedSQLiteSeries(ctx, s.db); err != nil {
+		return deleted, err
 	}
-	if err := tx.Commit(); err != nil {
-		return 0, err
-	}
-	raw := s.deleteRawBefore(metricName, before.UnixMilli())
-	hotCutoff := fromMillis(bucketStartMillis(before.UnixMilli(), time.Minute.Milliseconds()))
-	hot, hotErr := s.deleteHotRollups(metricName, "", nil, &hotCutoff)
-	return deleted + raw + hot, hotErr
+	return deleted, nil
 }
 
-// CleanupExpired deletes data past each metric's effective retention in one
-// transaction. Definitions that share a tier/cutoff share one DELETE, keeping
-// the scheduled cleanup out of the report write path and avoiding per-metric
-// index churn.
-func (s *Store) CleanupExpired(ctx context.Context, now time.Time) (int64, error) {
-	if err := s.ensureOpen(); err != nil {
-		return 0, err
+func (s *Store) sqliteV4HasPointsBefore(ctx context.Context, metricName string, beforeNano int64) (bool, error) {
+	metricFilter := ""
+	blockArgs := []any{beforeNano}
+	hotArgs := []any{beforeNano}
+	if strings.TrimSpace(metricName) != "" {
+		metricFilter = " AND s.metric_name = ?"
+		blockArgs = append(blockArgs, metricName)
+		hotArgs = append(hotArgs, metricName)
 	}
-	s.retentionMu.Lock()
-	defer s.retentionMu.Unlock()
+	args := append(blockArgs, hotArgs...)
+	var exists bool
+	err := s.db.QueryRowContext(ctx, fmt.Sprintf(
+		`SELECT EXISTS(
+			SELECT 1 FROM %s b JOIN %s s ON s.id = b.series_id
+			WHERE b.start_nano < ?%s LIMIT 1
+		) OR EXISTS(
+			SELECT 1 FROM %s p JOIN %s s ON s.id = p.series_id
+			WHERE p.ts_nano < ?%s LIMIT 1
+		)`,
+		s.tables.pointBlocks, s.tables.series, metricFilter,
+		s.tables.pointValues, s.tables.series, metricFilter,
+	), args...).Scan(&exists)
+	return exists, err
+}
 
+// CleanupExpired deletes expired raw points for every metric.
+//
+// CleanupExpired 根据各指标保留天数清理过期原始点。
+func (s *Store) CleanupExpired(ctx context.Context, now time.Time) (int64, error) {
 	defs, err := s.ListMetrics(ctx)
 	if err != nil {
 		return 0, err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	type cleanupGroupKey struct {
-		interval    time.Duration
-		beforeMilli int64
-		all         bool
-	}
-	groups := make(map[cleanupGroupKey][]string)
-	disabled := make([]string, 0)
-	now = now.UTC()
+	var total int64
 	for _, def := range defs {
-		if def.RetentionDays == 0 {
-			disabled = append(disabled, def.Name)
+		if s.sqlitePingMerged && def.Name == sqliteVirtualPingLossMetric {
 			continue
 		}
-		policy := s.cfg.RollupPolicy.withMetricRetention(time.Duration(def.RetentionDays) * 24 * time.Hour)
-		retained := make(map[time.Duration]time.Duration, len(policy.Tiers))
-		for _, tier := range policy.Tiers {
-			retained[tier.Interval] = tier.Retention
-		}
-		for _, tier := range s.cfg.RollupPolicy.Tiers {
-			retention, keep := retained[tier.Interval]
-			if !keep {
-				key := cleanupGroupKey{interval: tier.Interval, all: true}
-				groups[key] = append(groups[key], def.Name)
-				continue
+		if def.RetentionDays == 0 {
+			deleted, err := s.DeleteSeries(ctx, Query{MetricName: def.Name})
+			if err != nil {
+				return total, err
 			}
-			before := bucketStartMillis(now.Add(-retention).UnixMilli(), tier.Interval.Milliseconds())
-			key := cleanupGroupKey{interval: tier.Interval, beforeMilli: before}
-			groups[key] = append(groups[key], def.Name)
+			total += deleted
+			continue
 		}
-	}
-
-	var total int64
-	if len(disabled) > 0 {
-		deleted, err := s.deleteRollupsForMetricsTx(ctx, disabled, tx)
+		deleted, err := s.DeleteBefore(ctx, def.Name, now.AddDate(0, 0, -def.RetentionDays))
 		if err != nil {
 			return total, err
 		}
 		total += deleted
-	}
-	keys := make([]cleanupGroupKey, 0, len(groups))
-	for key := range groups {
-		keys = append(keys, key)
-	}
-	sort.Slice(keys, func(i, j int) bool {
-		if keys[i].interval != keys[j].interval {
-			return keys[i].interval < keys[j].interval
-		}
-		if keys[i].all != keys[j].all {
-			return keys[i].all
-		}
-		return keys[i].beforeMilli < keys[j].beforeMilli
-	})
-	for _, key := range keys {
-		deleted, err := s.deleteRollupGroupTx(ctx, groups[key], key.interval, key.beforeMilli, key.all, tx)
-		if err != nil {
-			return total, err
-		}
-		total += deleted
-	}
-	if err := tx.Commit(); err != nil {
-		return total, err
-	}
-
-	for _, name := range disabled {
-		raw, rawErr := s.deleteRawPoints(name, "", nil)
-		hot, hotErr := s.deleteHotRollups(name, "", nil, nil)
-		total += raw + hot
-		if rawErr != nil {
-			return total, rawErr
-		}
-		if hotErr != nil {
-			return total, hotErr
-		}
-		s.deleteCoarseRollups(name)
 	}
 	return total, nil
 }
 
-func (s *Store) deleteRollupsForMetricsTx(ctx context.Context, names []string, tx *sql.Tx) (int64, error) {
-	if len(names) == 0 {
-		return 0, nil
+// buildWhere renders the WHERE clause and arguments for a raw query.
+//
+// buildWhere 根据 Query 构造 SQL WHERE 条件和参数。
+func (s *Store) buildWhere(query Query) (string, []any) {
+	args := []any{query.MetricName, query.Start.UnixNano(), query.End.UnixNano()}
+	parts := []string{
+		"metric_name = " + s.dialect.placeholder(1),
+		"ts_nano >= " + s.dialect.placeholder(2),
+		"ts_nano <= " + s.dialect.placeholder(3),
 	}
-	placeholders := make([]string, len(names))
-	args := make([]any, len(names))
-	for i, name := range names {
-		placeholders[i] = s.dialect.placeholder(i + 1)
-		args[i] = name
+	if strings.TrimSpace(query.EntityID) != "" {
+		args = append(args, query.EntityID)
+		parts = append(parts, "entity_id = "+s.dialect.placeholder(len(args)))
 	}
-	sqlText := fmt.Sprintf("DELETE FROM %s WHERE series_id IN (SELECT id FROM %s WHERE metric_name IN (%s))", s.tables.rollups, s.tables.series, strings.Join(placeholders, ", "))
-	res, err := tx.ExecContext(ctx, sqlText, args...)
-	if err != nil {
-		return 0, err
+	// Push tag filtering down into SQL via the dialect's JSON accessor so that
+	// LIMIT/OFFSET can also be applied by the database instead of pulling every
+	// matching row into memory. Keys are sorted for deterministic SQL.
+	for _, k := range sortedKeys(query.Tags) {
+		args = append(args, query.Tags[k])
+		parts = append(parts, s.dialect.jsonExtractEquals("tags", k, s.dialect.placeholder(len(args))))
 	}
-	return res.RowsAffected()
-}
-
-func (s *Store) deleteRollupGroupTx(ctx context.Context, names []string, interval time.Duration, beforeMilli int64, all bool, tx *sql.Tx) (int64, error) {
-	if len(names) == 0 {
-		return 0, nil
-	}
-	args := []any{interval.Milliseconds()}
-	placeholders := make([]string, len(names))
-	for i, name := range names {
-		args = append(args, name)
-		placeholders[i] = s.dialect.placeholder(len(args))
-	}
-	where := "resolution_id IN (SELECT id FROM " + s.tables.resolutions + " WHERE resolution_milli = " + s.dialect.placeholder(1) + ")" +
-		" AND series_id IN (SELECT id FROM " + s.tables.series + " WHERE metric_name IN (" + strings.Join(placeholders, ", ") + "))"
-	if !all {
-		args = append(args, beforeMilli)
-		where += " AND bucket_milli < " + s.dialect.placeholder(len(args))
-	}
-	res, err := tx.ExecContext(ctx, fmt.Sprintf("DELETE FROM %s WHERE %s", s.tables.rollups, where), args...)
-	if err != nil {
-		return 0, err
-	}
-	return res.RowsAffected()
+	return strings.Join(parts, " AND "), args
 }
 
 // sortedKeys returns sorted map keys.
@@ -1496,8 +2023,8 @@ func scanDefinition(scanner interface{ Scan(dest ...any) error }) (Definition, e
 	}
 	def.Type = MetricType(typ)
 	def.Metadata = metadata
-	def.CreatedAt = fromMillis(created)
-	def.UpdatedAt = fromMillis(updated)
+	def.CreatedAt = time.Unix(0, created).UTC()
+	def.UpdatedAt = time.Unix(0, updated).UTC()
 	return def, nil
 }
 
@@ -1505,8 +2032,9 @@ func scanDefinition(scanner interface{ Scan(dest ...any) error }) (Definition, e
 //
 // sortedPoints 返回按时间排序的点；若输入已排序则直接复用。
 func sortedPoints(points []Point) []Point {
-	// Most store queries already return time-ordered representatives. Detecting
-	// that avoids a copy and sort allocation on the common path.
+	// Callers frequently pass series that are already time-ordered (the SQL
+	// queries ORDER BY ts_nano). Detecting that lets us return the input as-is
+	// and skip the copy + sort allocation on the common path.
 	if isTimeSorted(points) {
 		return points
 	}

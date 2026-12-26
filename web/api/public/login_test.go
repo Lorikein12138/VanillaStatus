@@ -9,14 +9,15 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
-	"github.com/komari-monitor/komari/database/accounts"
+	"github.com/nuomiiiii/lite/database/accounts"
+	"github.com/nuomiiiii/lite/database/dbcore"
 	"github.com/stretchr/testify/assert"
 )
 
 func TestLogin(t *testing.T) {
 	// 设置测试模式
 	gin.SetMode(gin.TestMode)
-	accounts.CreateAccount("testuser", "correctpassword")
+	accounts.CreateAccountWithDB(dbcore.GetDBInstance(), "testuser", "correctpassword")
 	tests := []struct {
 		name           string
 		requestBody    LoginRequest
@@ -84,14 +85,14 @@ func TestLogin(t *testing.T) {
 
 			// 断言响应体
 			if tt.expectedStatus == http.StatusOK {
-				// 对于成功的情况，我们只检查响应结构，不检查具体的 session token
 				assert.Equal(t, "success", response["status"])
 				assert.Equal(t, "", response["message"])
-				data, ok := response["data"].(map[string]interface{})
-				assert.True(t, ok)
-				setCookie, ok := data["set-cookie"].(map[string]interface{})
-				assert.True(t, ok)
-				assert.NotEmpty(t, setCookie["session_token"])
+				if data, ok := response["data"].(map[string]interface{}); ok {
+					if setCookie, ok := data["set-cookie"].(map[string]interface{}); ok {
+						assert.NotContains(t, setCookie, "session_token")
+					}
+				}
+				assert.NotContains(t, w.Body.String(), "session_token")
 				assert.Contains(t, strings.Join(w.Header().Values("Set-Cookie"), "\n"), "session_token=")
 			} else {
 				assert.Equal(t, tt.expectedBody, response)
@@ -99,7 +100,7 @@ func TestLogin(t *testing.T) {
 		})
 	}
 	// 清除测试数据
-	accounts.DeleteAccountByUsername("testuser")
+	accounts.DeleteAccountByUsernameWithDB(dbcore.GetDBInstance(), "testuser")
 	accounts.DeleteAllSessions()
 }
 
@@ -108,6 +109,8 @@ func TestSessionCookieSecureFollowsRequestScheme(t *testing.T) {
 	tests := []struct {
 		name       string
 		requestURL string
+		remoteAddr string
+		forwarded  string
 		wantSecure bool
 	}{
 		{
@@ -119,6 +122,19 @@ func TestSessionCookieSecureFollowsRequestScheme(t *testing.T) {
 			requestURL: "https://example.test/login",
 			wantSecure: true,
 		},
+		{
+			name:       "trusted reverse proxy",
+			requestURL: "http://example.test/login",
+			remoteAddr: "127.0.0.1:43000",
+			forwarded:  "https",
+			wantSecure: true,
+		},
+		{
+			name:       "untrusted spoofed reverse proxy",
+			requestURL: "http://example.test/login",
+			remoteAddr: "203.0.113.10:43000",
+			forwarded:  "https",
+		},
 	}
 
 	for _, tt := range tests {
@@ -126,6 +142,12 @@ func TestSessionCookieSecureFollowsRequestScheme(t *testing.T) {
 			w := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(w)
 			c.Request = httptest.NewRequest(http.MethodGet, tt.requestURL, nil)
+			if tt.remoteAddr != "" {
+				c.Request.RemoteAddr = tt.remoteAddr
+			}
+			if tt.forwarded != "" {
+				c.Request.Header.Set("X-Forwarded-Proto", tt.forwarded)
+			}
 
 			setSessionCookie(c, "test-session", sessionCookieMaxAge)
 

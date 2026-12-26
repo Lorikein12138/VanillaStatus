@@ -4,22 +4,22 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"strings"
 	"time"
 
-	"github.com/komari-monitor/komari/database/auditlog"
-	"github.com/komari-monitor/komari/internal/metricstore"
-	"github.com/komari-monitor/komari/pkg/metric"
-	"github.com/komari-monitor/komari/pkg/rpc"
+	"github.com/nuomiiiii/lite/database/auditlog"
+	"github.com/nuomiiiii/lite/database/metricstore"
+	"github.com/nuomiiiii/lite/pkg/metric"
+	"github.com/nuomiiiii/lite/pkg/rpc"
 )
 
 // admin.metric.go
 // Metrics 数据库迁移相关 RPC 方法（admin 命名空间）。
 //
-// 这些方法服务于「metrics 存储后端迁移」：把默认 SQLite（./data/metrics.db）中的
-// 历史数据搬运到管理员新配置的 MySQL/PostgreSQL。此操作只会由管理员显式触发，
-// 服务启动不会自动迁移数据。
+// 语义变更：过去这些方法用于把旧 lite.db 的 records/ping 表迁移到 metric store。
+// 现在“旧表 → metrics”已改为进程启动时自动一次性完成（见 metricstore.RunStartupMigration），
+// 无需 WebUI 介入。因此这些方法现在服务于「metrics 存储后端迁移」——即把默认
+// SQLite（./data/metrics.db）中的历史数据搬运到管理员新配置的 MySQL/PostgreSQL。
 //
 // 典型使用顺序（WebUI）：
 //  1. admin:editSettings 修改 metric_db_dsn 为 MySQL/PostgreSQL（后端会做连接测试
@@ -103,16 +103,6 @@ func adminUpdateMetricDefinition(ctx context.Context, req *rpc.JsonRpcRequest) (
 	if store == nil {
 		return nil, rpc.MakeError(rpc.InternalError, "metric store not initialized", nil)
 	}
-	var prevRetention *int
-	if defs, listErr := store.ListMetrics(ctx); listErr == nil {
-		for _, item := range defs {
-			if item.Name == params.Name {
-				v := item.RetentionDays
-				prevRetention = &v
-				break
-			}
-		}
-	}
 	def, err := store.UpdateMetricRetention(ctx, params.Name, params.RetentionDays)
 	if errors.Is(err, metric.ErrNotFound) {
 		return nil, rpc.MakeError(rpc.InvalidParams, "metric not found: "+params.Name, nil)
@@ -125,17 +115,7 @@ func adminUpdateMetricDefinition(ctx context.Context, req *rpc.JsonRpcRequest) (
 	}
 
 	actor, ip := auditActor(ctx)
-	retentionDesc := fmt.Sprintf("retention_days=%d", params.RetentionDays)
-	if prevRetention != nil {
-		retentionDesc = fmt.Sprintf("retention_days=%d -> %d", *prevRetention, params.RetentionDays)
-	}
-	level := "info"
-	note := ""
-	if params.RetentionDays == 0 {
-		level = "warn"
-		note = " (purging historical data)"
-	}
-	auditlog.Log(ip, actor, fmt.Sprintf("Update metric definition: name=%s, %s%s", params.Name, retentionDesc, note), level)
+	auditlog.Event(ip, actor, "info", "audit.metric_definition", map[string]string{"name": params.Name})
 
 	return metricDefinitionResponse{
 		Name:          def.Name,
@@ -206,11 +186,7 @@ func adminStartMetricMigration(ctx context.Context, req *rpc.JsonRpcRequest) (an
 	}
 
 	actor, ip := auditActor(ctx)
-	p := metricstore.GetStoreMigrationProgress()
-	auditlog.Log(ip, actor, fmt.Sprintf(
-		"Start metrics store migration: source=%s(%s) -> target=%s(%s)",
-		p.SourceDriver, p.SourceDSN, p.TargetDriver, p.TargetDSN,
-	), "info")
+	auditlog.Event(ip, actor, "info", "audit.metric_start_migration", nil)
 
 	return map[string]any{
 		"status":  "started",
@@ -221,16 +197,12 @@ func adminStartMetricMigration(ctx context.Context, req *rpc.JsonRpcRequest) (an
 // adminCancelMetricMigration 取消正在运行的 store-to-store 迁移。
 // 因写入是幂等 upsert，取消后可安全重新发起，不会产生重复数据。
 func adminCancelMetricMigration(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
-	before := metricstore.GetStoreMigrationProgress()
 	if err := metricstore.CancelStoreMigration(); err != nil {
 		return nil, rpc.MakeError(rpc.InvalidRequest, err.Error(), nil)
 	}
 
 	actor, ip := auditActor(ctx)
-	auditlog.Log(ip, actor, fmt.Sprintf(
-		"Cancel metrics store migration: source=%s -> target=%s, metrics=%d/%d, migrated_points=%d",
-		before.SourceDriver, before.TargetDriver, before.MetricsDone, before.TotalMetrics, before.MigratedPoints,
-	), "warn")
+	auditlog.Event(ip, actor, "warn", "audit.metric_cancel_migration", nil)
 
 	return map[string]any{
 		"status":  "canceled",

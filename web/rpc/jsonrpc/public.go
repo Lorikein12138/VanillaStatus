@@ -3,16 +3,21 @@ package jsonrpc
 import (
 	"context"
 	"strconv"
+	"strings"
 	"time"
 
-	"github.com/komari-monitor/komari/database"
-	"github.com/komari-monitor/komari/database/clients"
-	"github.com/komari-monitor/komari/database/models"
-	"github.com/komari-monitor/komari/database/records"
-	"github.com/komari-monitor/komari/internal/visibility"
-	"github.com/komari-monitor/komari/pkg/rpc"
-	"github.com/komari-monitor/komari/utils"
-	agent_runtime "github.com/komari-monitor/komari/web/agent"
+	"github.com/nuomiiiii/lite/database"
+	"github.com/nuomiiiii/lite/database/clients"
+	"github.com/nuomiiiii/lite/database/dbcore"
+	"github.com/nuomiiiii/lite/database/metricstore"
+	"github.com/nuomiiiii/lite/database/models"
+	"github.com/nuomiiiii/lite/database/records"
+	"github.com/nuomiiiii/lite/database/tasks"
+	"github.com/nuomiiiii/lite/database/trafficledger"
+	"github.com/nuomiiiii/lite/pkg/rpc"
+	"github.com/nuomiiiii/lite/pkg/selfupdate"
+	"github.com/nuomiiiii/lite/utils"
+	agent_runtime "github.com/nuomiiiii/lite/web/agent"
 )
 
 // public.go
@@ -29,32 +34,33 @@ func init() {
 	regPublic("getRecordsByUUID", publicGetRecordsByUUID, "Get load records for a client")
 	regPublic("getPingRecords", publicGetPingRecords, "Get ping records")
 	regPublic("getPublicPingTasks", publicGetPublicPingTasks, "List public ping tasks")
+	regPublic("getPublicReturnRoutes", publicGetPublicReturnRoutes, "List public return-route lines")
 }
 
 func regPublic(name string, h rpc.Handler, summary string) {
 	RegisterWithGroupAndMeta(name, "public", h, &rpc.MethodMeta{Name: "public:" + name, Summary: summary})
 }
 
-func publicGetNodesInformation(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
-	view, rpcErr := monitoringView(ctx)
-	if rpcErr != nil {
-		return nil, rpcErr
+// isLoginFromCtx 依据 meta 判断是否为已登录管理员。
+func isLoginFromCtx(ctx context.Context) bool {
+	if meta := rpc.MetaFromContext(ctx); meta != nil {
+		return meta.Principal != nil && meta.Principal.HasRole(rpc.RoleAdmin)
 	}
+	return false
+}
+
+func publicGetNodesInformation(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 	clientList, err := clients.GetAllClientBasicInfo()
 	if err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to retrieve client information: "+err.Error(), nil)
 	}
-	if !view.Admin {
-		out := make([]visibility.Object, 0, len(clientList))
-		for _, node := range clientList {
-			if !node.Hidden && view.includes(node.UUID) {
-				out = append(out, view.Node(node, false))
-			}
-		}
-		return out, nil
-	}
+	applyThemeTrafficCompatibility(clientList)
+	isLogin := isLoginFromCtx(ctx)
 	j := 0
 	for i := 0; i < len(clientList); i++ {
+		if clientList[i].Hidden && !isLogin {
+			continue
+		}
 		clientList[i].IPv4 = ""
 		clientList[i].IPv6 = ""
 		clientList[i].Remark = ""
@@ -64,7 +70,7 @@ func publicGetNodesInformation(ctx context.Context, _ *rpc.JsonRpcRequest) (any,
 		j++
 	}
 	clientList = clientList[:j]
-	return clientList, nil
+	return rpcClientsWithoutMCP(clientList), nil
 }
 
 func publicGetPublicSettings(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
@@ -76,24 +82,14 @@ func publicGetPublicSettings(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *
 	if meta := rpc.MetaFromContext(ctx); meta != nil && meta.TempShareValid {
 		p["private_site"] = false
 	}
-	view, _ := requestVisibility(ctx)
-	if view.Access && !view.Admin {
-		nodes, err := visibility.VisibleNodes()
-		if err != nil {
-			return nil, rpc.MakeError(rpc.InternalError, "Failed to read visible nodes", nil)
-		}
-		view = view.WithNodes(nodes)
-	}
-	p[visibility.Key] = view.Fields
-	p[visibility.VersionKey] = view.Version
-	p[visibility.AccessKey] = view.Access
 	return p, nil
 }
 
 func publicGetVersion(_ context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 	return map[string]any{
-		"version": utils.CurrentVersion,
-		"hash":    utils.VersionHash,
+		"version":    utils.CurrentVersion,
+		"hash":       utils.VersionHash,
+		"deployment": selfupdate.DeploymentType(),
 	}, nil
 }
 
@@ -106,13 +102,24 @@ func publicGetMe(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcE
 	}
 	u := meta.User
 	return map[string]any{
-		"username":    u.Username,
-		"logged_in":   true,
-		"uuid":        u.UUID,
-		"sso_type":    u.SSOType,
-		"sso_id":      u.SSOID,
-		"2fa_enabled": u.TwoFactor != "",
+		"username":     u.Username,
+		"logged_in":    true,
+		"uuid":         u.UUID,
+		"sso_type":     u.SSOType,
+		"sso_id":       u.SSOID,
+		"2fa_enabled":  u.TwoFactor != "",
+		"has_password": u.Passwd != "",
+		"language":     u.Language,
+		"color":        u.Color,
+		"avatar_url":   accountAvatarURL(u.AvatarVersion),
 	}, nil
+}
+
+func accountAvatarURL(version string) string {
+	if strings.TrimSpace(version) == "" {
+		return ""
+	}
+	return "/api/admin/account/avatar/" + version
 }
 
 func publicGetClientRecentRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
@@ -123,23 +130,32 @@ func publicGetClientRecentRecords(ctx context.Context, req *rpc.JsonRpcRequest) 
 	if params.UUID == "" {
 		return nil, rpc.MakeError(rpc.InvalidParams, "UUID is required", nil)
 	}
-	view, rpcErr := monitoringView(ctx)
-	if rpcErr != nil {
-		return nil, rpcErr
+	if !isLoginFromCtx(ctx) && isHiddenClient(params.UUID) {
+		return nil, rpc.MakeError(rpc.InvalidParams, "UUID is required", nil) // 防止未登录获取隐藏客户端
 	}
-	if !view.includes(params.UUID) {
-		return nil, rpc.MakeError(rpc.InvalidParams, "UUID is required", nil)
-	}
-	if view.Admin {
-		return agent_runtime.GetRecentReports(params.UUID), nil
-	}
-	out := []visibility.Object{}
-	if view.HasLoad() {
-		for _, report := range agent_runtime.GetRecentReports(params.UUID) {
-			out = append(out, view.Report(report, true))
+	reports := agent_runtime.GetRecentReports(params.UUID)
+	if usage, ok := calibratedUsageForClient(ctx, params.UUID); ok && len(reports) > 0 {
+		newestUp := reports[len(reports)-1].Network.TotalUp
+		newestDown := reports[len(reports)-1].Network.TotalDown
+		for index := range reports {
+			reports[index].Network.TotalUp = trafficledger.ShiftCumulativeCounter(reports[index].Network.TotalUp, newestUp, usage.Up)
+			reports[index].Network.TotalDown = trafficledger.ShiftCumulativeCounter(reports[index].Network.TotalDown, newestDown, usage.Down)
 		}
 	}
-	return out, nil
+	return reports, nil
+}
+
+// isHiddenClient 查询指定 uuid 是否为隐藏节点。
+func isHiddenClient(uuid string) bool {
+	var hiddenClients []models.Client
+	db := dbcore.GetDBInstance()
+	_ = db.Select("uuid").Where("hidden = ?", true).Find(&hiddenClients).Error
+	for _, cli := range hiddenClients {
+		if cli.UUID == uuid {
+			return true
+		}
+	}
+	return false
 }
 
 func publicGetRecordsByUUID(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
@@ -149,11 +165,11 @@ func publicGetRecordsByUUID(ctx context.Context, req *rpc.JsonRpcRequest) (any, 
 		Hours    string `json:"hours"`
 	}
 	req.BindParams(&params)
-	view, rpcErr := monitoringView(ctx)
-	if rpcErr != nil {
-		return nil, rpcErr
+	isLogin := isLoginFromCtx(ctx)
+	if !isLogin && params.UUID != "" && isHiddenClient(params.UUID) {
+		return nil, rpc.MakeError(rpc.InvalidParams, "UUID is required", nil)
 	}
-	if params.UUID == "" || !view.includes(params.UUID) {
+	if params.UUID == "" {
 		return nil, rpc.MakeError(rpc.InvalidParams, "UUID is required", nil)
 	}
 	hours := params.Hours
@@ -173,10 +189,17 @@ func publicGetRecordsByUUID(ctx context.Context, req *rpc.JsonRpcRequest) (any, 
 		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid load_type parameter", nil)
 	}
 	now := time.Now().UTC()
-	start := now.Add(-time.Duration(hoursInt) * time.Hour)
-	clientRecords, err := view.queryLoad(ctx, params.UUID, params.LoadType, start, now, 0)
+	clientRecords, err := records.GetRecordsByClientAndTimeForLoadType(params.UUID, now.Add(-time.Duration(hoursInt)*time.Hour), now, params.LoadType)
 	if err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to fetch records: "+err.Error(), nil)
+	}
+	if usage, ok := calibratedUsageForClient(ctx, params.UUID); ok && len(clientRecords) > 0 {
+		newestUp := clientRecords[len(clientRecords)-1].NetTotalUp
+		newestDown := clientRecords[len(clientRecords)-1].NetTotalDown
+		for index := range clientRecords {
+			clientRecords[index].NetTotalUp = trafficledger.ShiftCumulativeCounter(clientRecords[index].NetTotalUp, newestUp, usage.Up)
+			clientRecords[index].NetTotalDown = trafficledger.ShiftCumulativeCounter(clientRecords[index].NetTotalDown, newestDown, usage.Down)
+		}
 	}
 	response := map[string]any{
 		"records": clientRecords,
@@ -190,34 +213,12 @@ func publicGetRecordsByUUID(ctx context.Context, req *rpc.JsonRpcRequest) (any, 
 			"load_type": params.LoadType,
 		}
 	}
-	if !view.Admin {
-		projected := make([]visibility.Object, 0, len(clientRecords))
-		for _, record := range clientRecords {
-			projected = append(projected, view.Record(record, params.LoadType, true))
-		}
-		response["records"] = projected
-	}
-	if (params.LoadType == "" || params.LoadType == "all" || params.LoadType == "gpu") && view.AllowsAny("gpu", "temperature") {
-		gpuRecords, err := view.queryGPU(ctx, params.UUID, start, now)
-		if err != nil {
-			return nil, rpc.MakeError(rpc.InternalError, "Failed to fetch GPU records: "+err.Error(), nil)
-		}
-		if len(gpuRecords) > 0 {
+	if params.LoadType == "" || params.LoadType == "all" || params.LoadType == "gpu" {
+		gpuRecords, err := records.GetGPURecordsByClientAndTime(params.UUID, now.Add(-time.Duration(hoursInt)*time.Hour), now)
+		if err == nil && len(gpuRecords) > 0 {
 			gpuDevices := make(map[string]any)
 			for _, record := range gpuRecords {
 				deviceKey := strconv.Itoa(record.DeviceIndex)
-				if !view.Admin {
-					device, _ := gpuDevices[deviceKey].(map[string]any)
-					if device == nil {
-						device = map[string]any{"device_index": record.DeviceIndex, "records": []visibility.Object{}}
-						if view.Allows("hardware") {
-							device["device_name"] = record.DeviceName
-						}
-						gpuDevices[deviceKey] = device
-					}
-					device["records"] = append(device["records"].([]visibility.Object), view.GPURecord(record))
-					continue
-				}
 				if gpuDevices[deviceKey] == nil {
 					gpuDevices[deviceKey] = map[string]any{
 						"device_index": record.DeviceIndex,
@@ -239,35 +240,42 @@ func publicGetRecordsByUUID(ctx context.Context, req *rpc.JsonRpcRequest) (any, 
 	return response, nil
 }
 
-func publicGetPublicPingTasks(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
-	view, rpcErr := monitoringView(ctx)
-	if rpcErr != nil {
-		return nil, rpcErr
-	}
-	pingTasks, err := view.pingTasks()
+func publicGetPublicPingTasks(_ context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+	pingTasks, err := tasks.GetAllPingTasks()
 	if err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, err.Error(), nil)
 	}
 	type publicPingTask struct {
 		Id        uint     `json:"id"`
-		Weight    int      `json:"weight"`
 		Name      string   `json:"name"`
 		Clients   []string `json:"clients"`
 		DefaultOn bool     `json:"default_on"`
 		Type      string   `json:"type"`
 		Interval  int      `json:"interval"`
+		Weight    int      `json:"weight"`
 	}
 	out := make([]publicPingTask, len(pingTasks))
 	for i, task := range pingTasks {
 		out[i] = publicPingTask{
 			Id:        task.Id,
-			Weight:    task.Weight,
 			Name:      task.Name,
 			Clients:   task.Clients,
 			DefaultOn: task.DefaultOn,
 			Type:      task.Type,
 			Interval:  task.Interval,
+			Weight:    task.Weight,
 		}
+	}
+	return out, nil
+}
+
+func publicGetPublicReturnRoutes(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+	out, err := tasks.ListPublicReturnRoutes(isLoginFromCtx(ctx))
+	if err != nil {
+		return nil, rpc.MakeError(rpc.InternalError, err.Error(), nil)
+	}
+	if out == nil {
+		out = []tasks.PublicReturnRoute{}
 	}
 	return out, nil
 }
@@ -277,45 +285,44 @@ func filterPublicRecordsByLoadType(recs []models.Record, loadType string) []map[
 	out := make([]map[string]any, 0, len(recs))
 	for _, r := range recs {
 		record := map[string]any{"client": r.Client, "time": r.Time}
-		p := records.ProjectLoad(r, loadType)
 		switch loadType {
 		case "cpu":
-			record["cpu"] = *p.Cpu
+			record["cpu"] = r.Cpu
 		case "gpu":
-			record["gpu"] = *p.Gpu
+			record["gpu"] = r.Gpu
 		case "ram":
-			record["ram"] = *p.Ram
-			record["ram_total"] = *p.RamTotal
-			if *p.RamTotal > 0 {
-				record["ram_percent"] = float32(*p.Ram) / float32(*p.RamTotal) * 100
+			record["ram"] = r.Ram
+			record["ram_total"] = r.RamTotal
+			if r.RamTotal > 0 {
+				record["ram_percent"] = float32(r.Ram) / float32(r.RamTotal) * 100
 			}
 		case "swap":
-			record["swap"] = *p.Swap
-			record["swap_total"] = *p.SwapTotal
-			if *p.SwapTotal > 0 {
-				record["swap_percent"] = float32(*p.Swap) / float32(*p.SwapTotal) * 100
+			record["swap"] = r.Swap
+			record["swap_total"] = r.SwapTotal
+			if r.SwapTotal > 0 {
+				record["swap_percent"] = float32(r.Swap) / float32(r.SwapTotal) * 100
 			}
 		case "load":
-			record["load"] = *p.Load
+			record["load"] = r.Load
 		case "temp":
-			record["temp"] = *p.Temp
+			record["temp"] = r.Temp
 		case "disk":
-			record["disk"] = *p.Disk
-			record["disk_total"] = *p.DiskTotal
-			if *p.DiskTotal > 0 {
-				record["disk_percent"] = float32(*p.Disk) / float32(*p.DiskTotal) * 100
+			record["disk"] = r.Disk
+			record["disk_total"] = r.DiskTotal
+			if r.DiskTotal > 0 {
+				record["disk_percent"] = float32(r.Disk) / float32(r.DiskTotal) * 100
 			}
 		case "network":
-			record["net_in"] = *p.NetIn
-			record["net_out"] = *p.NetOut
-			record["net_total_up"] = *p.NetTotalUp
-			record["net_total_down"] = *p.NetTotalDown
+			record["net_in"] = r.NetIn
+			record["net_out"] = r.NetOut
+			record["net_total_up"] = r.NetTotalUp
+			record["net_total_down"] = r.NetTotalDown
 		case "process":
-			record["process"] = *p.Process
+			record["process"] = r.Process
 		case "connections":
-			record["connections"] = *p.Connections
-			record["connections_udp"] = *p.ConnectionsUdp
-			record["connections_tcp"] = *p.Connections - *p.ConnectionsUdp
+			record["connections"] = r.Connections
+			record["connections_udp"] = r.ConnectionsUdp
+			record["connections_tcp"] = r.Connections - r.ConnectionsUdp
 		}
 		out = append(out, record)
 	}
@@ -326,18 +333,48 @@ func filterPublicRecordsByLoadType(recs []models.Record, loadType string) []map[
 
 func publicGetPingRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 	var params struct {
-		UUID     string `json:"uuid"`
-		TaskID   string `json:"task_id"`
-		Hours    string `json:"hours"`
-		MaxCount int    `json:"max_count"`
+		UUID   string `json:"uuid"`
+		TaskID string `json:"task_id"`
+		Hours  string `json:"hours"`
 	}
 	req.BindParams(&params)
 	if params.UUID == "" && params.TaskID == "" {
 		return nil, rpc.MakeError(rpc.InvalidParams, "UUID or task_id is required", nil)
 	}
-	view, rpcErr := monitoringView(ctx)
-	if rpcErr != nil {
-		return nil, rpcErr
+	isLogin := isLoginFromCtx(ctx)
+
+	type recordsResp struct {
+		TaskId uint      `json:"task_id,omitempty"`
+		Time   time.Time `json:"time"`
+		Value  float64   `json:"value"`
+		Client string    `json:"client,omitempty"`
+	}
+	type clientBasicInfo struct {
+		Client string  `json:"client"`
+		Loss   float64 `json:"loss"`
+		Min    float64 `json:"min"`
+		Max    float64 `json:"max"`
+	}
+	type resp struct {
+		Count     int               `json:"count"`
+		BasicInfo []clientBasicInfo `json:"basic_info,omitempty"`
+		Records   []recordsResp     `json:"records"`
+		Tasks     []map[string]any  `json:"tasks,omitempty"`
+	}
+
+	hiddenMap := map[string]bool{}
+	response := &resp{Count: 0, Records: []recordsResp{}}
+
+	if !isLogin {
+		var hiddenClients []models.Client
+		db := dbcore.GetDBInstance()
+		_ = db.Select("uuid").Where("hidden = ?", true).Find(&hiddenClients).Error
+		for _, cli := range hiddenClients {
+			hiddenMap[cli.UUID] = true
+		}
+		if params.UUID != "" && hiddenMap[params.UUID] {
+			return response, nil // 对尝试获取隐藏 uuid 返回空
+		}
 	}
 
 	hours := params.Hours
@@ -359,9 +396,108 @@ func publicGetPingRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 		}
 	}
 
-	response, err := view.pingHistory(ctx, params.UUID, taskId, params.MaxCount, startTime, endTime, false)
+	recs, err := tasks.GetPingRecords(params.UUID, taskId, startTime, endTime)
 	if err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to fetch ping records: "+err.Error(), nil)
 	}
+	pingTasks, err := tasks.GetAllPingTasks()
+	if err != nil {
+		return nil, rpc.MakeError(rpc.InternalError, "Failed to fetch ping tasks: "+err.Error(), nil)
+	}
+	recs = filterPingRecordsByCurrentAssignments(recs, pingTasksByStringID(pingTasks))
+
+	clientStats := make(map[string]struct {
+		total, loss int
+		min, max    float64
+	})
+	for _, r := range recs {
+		if r.Client != "" && !isLogin && hiddenMap[r.Client] {
+			continue
+		}
+		rec := recordsResp{Time: r.Time.UTC(), Value: r.Value, Client: r.Client, TaskId: r.TaskId}
+		stats := clientStats[r.Client]
+		stats.total++
+		if r.Value < 0 {
+			stats.loss++
+		} else {
+			if stats.min == 0 || r.Value < stats.min {
+				stats.min = r.Value
+			}
+			if r.Value > stats.max {
+				stats.max = r.Value
+			}
+		}
+		clientStats[r.Client] = stats
+		response.Records = append(response.Records, rec)
+	}
+
+	if len(clientStats) > 0 {
+		response.BasicInfo = make([]clientBasicInfo, 0, len(clientStats))
+		for client, stats := range clientStats {
+			if client != "" && !isLogin && hiddenMap[client] {
+				continue
+			}
+			loss := float64(0)
+			if stats.total > 0 {
+				loss = float64(stats.loss) / float64(stats.total) * 100
+			}
+			response.BasicInfo = append(response.BasicInfo, clientBasicInfo{Client: client, Loss: loss, Min: stats.min, Max: stats.max})
+		}
+	}
+
+	if params.UUID != "" || taskId != -1 {
+		tasksList := make([]map[string]any, 0, len(pingTasks))
+		for _, t := range pingTasks {
+			if taskId != -1 && t.Id != uint(taskId) {
+				continue
+			}
+			if params.UUID != "" && !t.AppliesToClient(params.UUID) {
+				continue
+			}
+			totalCount, lossCount, validCount := 0, 0, 0
+			minLatency, maxLatency, sumLatency := 0.0, 0.0, 0.0
+			for _, r := range recs {
+				if r.TaskId != t.Id {
+					continue
+				}
+				if params.UUID != "" && r.Client != params.UUID {
+					continue
+				}
+				totalCount++
+				if r.Value < 0 {
+					lossCount++
+				} else {
+					validCount++
+					sumLatency += r.Value
+					if minLatency == 0 || r.Value < minLatency {
+						minLatency = r.Value
+					}
+					if r.Value > maxLatency {
+						maxLatency = r.Value
+					}
+				}
+			}
+			lossRate := float64(0)
+			if totalCount > 0 {
+				lossRate = float64(lossCount) / float64(totalCount) * 100
+			}
+			avgLatency := 0.0
+			if validCount > 0 {
+				avgLatency = metricstore.RoundLatencyMS(sumLatency / float64(validCount))
+			}
+			taskInfo := map[string]any{
+				"id": t.Id, "name": t.Name, "type": t.Type, "interval": t.Interval,
+				"default_on": t.DefaultOn, "loss": lossRate, "min": metricstore.RoundLatencyMS(minLatency),
+				"max": metricstore.RoundLatencyMS(maxLatency), "avg": avgLatency, "total": totalCount,
+			}
+			if params.UUID == "" && taskId != -1 {
+				taskInfo["clients"] = t.Clients
+			}
+			tasksList = append(tasksList, taskInfo)
+		}
+		response.Tasks = tasksList
+	}
+
+	response.Count = len(response.Records)
 	return response, nil
 }

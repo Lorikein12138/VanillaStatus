@@ -2,10 +2,11 @@ package jsonrpc
 
 import (
 	"context"
+	"strings"
 
-	"github.com/komari-monitor/komari/database/models"
-	"github.com/komari-monitor/komari/database/tasks"
-	"github.com/komari-monitor/komari/pkg/rpc"
+	"github.com/nuomiiiii/lite/database/models"
+	"github.com/nuomiiiii/lite/database/tasks"
+	"github.com/nuomiiiii/lite/pkg/rpc"
 )
 
 // admin.task.go
@@ -34,7 +35,10 @@ func projectTaskResults(results []models.TaskResult) []map[string]any {
 	return out
 }
 
-func adminGetTasks(_ context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+func adminGetTasks(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+	if err := denyAPIKey(ctx); err != nil {
+		return nil, err
+	}
 	dbTasks, err := tasks.GetAllTasks()
 	if err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to retrieve tasks: "+err.Error(), nil)
@@ -55,7 +59,10 @@ func adminGetTasks(_ context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcE
 	return responseTasks, nil
 }
 
-func adminGetTaskById(_ context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+func adminGetTaskById(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+	if err := denyAPIKey(ctx); err != nil {
+		return nil, err
+	}
 	var params struct {
 		TaskID string `json:"task_id"`
 	}
@@ -82,7 +89,10 @@ func adminGetTaskById(_ context.Context, req *rpc.JsonRpcRequest) (any, *rpc.Jso
 	}, nil
 }
 
-func adminGetTasksByClientId(_ context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+func adminGetTasksByClientId(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+	if err := denyAPIKey(ctx); err != nil {
+		return nil, err
+	}
 	var params struct {
 		UUID string `json:"uuid"`
 	}
@@ -100,7 +110,10 @@ func adminGetTasksByClientId(_ context.Context, req *rpc.JsonRpcRequest) (any, *
 	return list, nil
 }
 
-func adminGetSpecificTaskResult(_ context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+func adminGetSpecificTaskResult(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+	if err := denyAPIKey(ctx); err != nil {
+		return nil, err
+	}
 	var params struct {
 		TaskID string `json:"task_id"`
 		UUID   string `json:"uuid"`
@@ -119,19 +132,39 @@ func adminGetSpecificTaskResult(_ context.Context, req *rpc.JsonRpcRequest) (any
 	return result, nil
 }
 
-func adminGetTaskResultsByTaskId(_ context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+func adminGetTaskResultsByTaskId(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+	if err := denyAPIKey(ctx); err != nil {
+		return nil, err
+	}
 	var params struct {
-		TaskID string `json:"task_id"`
+		TaskID  string `json:"task_id"`
+		Clients string `json:"clients"`
 	}
 	req.BindParams(&params)
 	if params.TaskID == "" {
 		return nil, rpc.MakeError(rpc.InvalidParams, "Task ID is required", nil)
 	}
-	results, err := tasks.GetTaskResultsByTaskId(params.TaskID)
+	var filterClients []string
+	if raw := strings.TrimSpace(params.Clients); raw != "" {
+		for _, part := range strings.Split(raw, ",") {
+			if id := strings.TrimSpace(part); id != "" {
+				filterClients = append(filterClients, id)
+			}
+		}
+	}
+	var (
+		results []models.TaskResult
+		err     error
+	)
+	if len(filterClients) > 0 {
+		results, err = tasks.GetTaskResultsByTaskIdAndClients(params.TaskID, filterClients)
+	} else {
+		results, err = tasks.GetTaskResultsByTaskId(params.TaskID)
+	}
 	if err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to retrieve task results: "+err.Error(), nil)
 	}
-	if len(results) == 0 {
+	if len(results) == 0 && len(filterClients) == 0 {
 		return nil, rpc.MakeError(rpc.NotFound, "No results found for this task", nil)
 	}
 	return results, nil

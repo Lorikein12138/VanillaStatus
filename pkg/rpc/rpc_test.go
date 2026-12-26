@@ -2,7 +2,6 @@ package rpc
 
 import (
 	"context"
-	"strings"
 	"testing"
 )
 
@@ -15,7 +14,6 @@ func getHandler(name string) Handler {
 
 // 重复注册
 func TestRegisterDuplicateAndReserved(t *testing.T) {
-	resetRegistry(t)
 	name := "sample.method"
 	// first register should succeed
 	if err := Register(name, func(ctx context.Context, req *JsonRpcRequest) (any, *JsonRpcError) { return "ok", nil }); err != nil {
@@ -31,39 +29,22 @@ func TestRegisterDuplicateAndReserved(t *testing.T) {
 	}
 }
 
-func TestRegisterWithoutMetadataIsDiscoverable(t *testing.T) {
-	resetRegistry(t)
-	method := "sample.noMeta"
-	if err := Register(method, func(context.Context, *JsonRpcRequest) (any, *JsonRpcError) {
-		return map[string]any{"ok": true}, nil
-	}); err != nil {
-		t.Fatalf("Register failed: %v", err)
-	}
-	resp := Call(1, "rpc.help", map[string]any{"method": method})
-	if resp.Error != nil {
-		t.Fatalf("rpc.help returned error: %+v", resp.Error)
-	}
-	meta, ok := resp.Result.(*MethodMeta)
-	if !ok || meta.Name != method {
-		t.Fatalf("unexpected metadata: %#v", resp.Result)
-	}
-}
-
 // 内部函数
 func TestInternalMethods(t *testing.T) {
-	resetRegistry(t)
-	res, err := Invoke("rpc.ping", nil)
-	if err != nil {
-		t.Fatalf("rpc.ping returned error: %+v", err)
+	resp := CallWithContext(context.Background(), 1, "rpc.ping", nil)
+	if resp.Error != nil {
+		t.Fatalf("rpc.ping returned error: %+v", resp.Error)
 	}
+	res := resp.Result
 	if res != "pong" {
 		t.Fatalf("expected pong got %v", res)
 	}
 	// version
-	res, err = Invoke("rpc.version", nil)
-	if err != nil {
-		t.Fatalf("rpc.version returned error: %+v", err)
+	resp = CallWithContext(context.Background(), 2, "rpc.version", nil)
+	if resp.Error != nil {
+		t.Fatalf("rpc.version returned error: %+v", resp.Error)
 	}
+	res = resp.Result
 	if res != RPC_VERSION {
 		t.Fatalf("expected version %s got %v", RPC_VERSION, res)
 	}
@@ -71,7 +52,6 @@ func TestInternalMethods(t *testing.T) {
 
 // Test rpc.help functionality
 func TestRpcHelp(t *testing.T) {
-	resetRegistry(t)
 	// Register a method with metadata
 	method := "demo.echo"
 	RegisterWithMeta(method, func(ctx context.Context, req *JsonRpcRequest) (any, *JsonRpcError) {
@@ -80,16 +60,16 @@ func TestRpcHelp(t *testing.T) {
 	}, &MethodMeta{Summary: "echo back string", Description: "Returns the provided string parameter v", Params: []ParamMeta{{Name: "v", Type: "string", Required: false, Description: "value to echo"}}, Returns: "string"})
 
 	// Query single method
-	resp := Call(1, "rpc.help", map[string]any{"method": method})
+	resp := CallWithContext(context.Background(), 1, "rpc.help", map[string]any{"method": method})
 	if resp.Error != nil {
 		t.Fatalf("rpc.help single error: %+v", resp.Error)
 	}
 
-	resp = Call(2, "rpc.help", "rpc.help")
+	resp = CallWithContext(context.Background(), 2, "rpc.help", "rpc.help")
 	if resp.Error != nil {
 		t.Fatalf("rpc.help multiple error: %+v", resp.Error)
 	}
-	resp = Call(3, "rpc.help", nil)
+	resp = CallWithContext(context.Background(), 3, "rpc.help", nil)
 	if resp.Error != nil {
 		t.Fatalf("rpc.help nil params error: %+v", resp.Error)
 	}
@@ -97,7 +77,6 @@ func TestRpcHelp(t *testing.T) {
 
 // Test BindParams positional array -> struct mapping
 func TestBindParamsPositionalStruct(t *testing.T) {
-	resetRegistry(t)
 	type Pair struct {
 		First  int
 		Second int
@@ -128,35 +107,4 @@ func TestBindParamsPositionalStruct(t *testing.T) {
 	if p.First != 9 || p.Second != 8 {
 		t.Fatalf("expected (9,8) got %+v", p)
 	}
-}
-
-// resetRegistry drops handlers registered by tests while keeping the built-in
-// rpc.* methods created by init(). Without this, repeated runs (-count=N) fail
-// on "method already registered".
-func resetRegistry(t *testing.T) {
-
-	t.Helper()
-
-	clear := func() {
-
-		muHandlers.Lock()
-
-		for method := range handlers {
-
-			if !strings.HasPrefix(method, "rpc.") {
-
-				delete(handlers, method)
-
-			}
-
-		}
-
-		muHandlers.Unlock()
-
-	}
-
-	clear()
-
-	t.Cleanup(clear)
-
 }

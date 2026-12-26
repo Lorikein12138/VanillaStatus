@@ -1,6 +1,6 @@
 package jsonrpc
 
-import "github.com/komari-monitor/komari/pkg/rpc"
+import "github.com/nuomiiiii/lite/pkg/rpc"
 
 // Register 以默认分组 "common" 注册方法。
 func Register(name string, cb rpc.Handler) error {
@@ -17,12 +17,5 @@ func RegisterWithGroupAndMeta(name, group string, cb rpc.Handler, meta *rpc.Meth
 	if group == "" {
 		group = "common"
 	}
-	method := group + ":" + name
-	if meta == nil {
-		meta = &rpc.MethodMeta{}
-	}
-	if meta.Name == "" || meta.Name == name {
-		meta.Name = method
-	}
-	return rpc.RegisterWithMeta(method, cb, meta)
+	return rpc.RegisterWithMeta(group+":"+name, cb, meta)
 }

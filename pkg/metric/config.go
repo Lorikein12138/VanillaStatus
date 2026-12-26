@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/go-sql-driver/mysql"
 )
 
 // Config describes database, pooling, migration, retention, and rollup settings.
@@ -53,16 +55,26 @@ type Config struct {
 	//
 	// ConnectTimeout 限制 Open 中首次 ping 数据库的时间。
 	ConnectTimeout time.Duration
+	// HeavyReadConcurrency bounds simultaneous historical batch scans for every
+	// backend. Zero keeps the compatibility default of one heavy scan at a time.
+	HeavyReadConcurrency int
 	// SQLite holds SQLite-specific options.
 	//
 	// SQLite 保存 SQLite 专用选项。
 	SQLite SQLiteOptions
 
-	// RollupPolicy configures downsampling tiers and tiered retention. Exact raw
-	// samples use the Store's fixed ten-minute in-memory window.
+	// RollupPolicy configures downsampling tiers and tiered retention. When it
+	// defines tiers, Store.Compact materializes them and enforces every
+	// retention window. The zero value disables rollups (raw points only).
 	//
-	// RollupPolicy 配置降采样层级和分层保留时间。
+	// RollupPolicy 配置降采样层级和分层保留时间；定义层级后，
+	// Store.Compact 会生成 rollup 并执行保留策略。零值表示禁用 rollup。
 	RollupPolicy RollupPolicy
+
+	// MigrationProgress receives best-effort progress snapshots while an
+	// automatic schema migration is running. Callbacks must return quickly and
+	// must not call back into the Store being opened.
+	MigrationProgress MigrationProgressFunc
 }
 
 // SQLiteOptions contains SQLite-specific performance and read-concurrency settings.
@@ -78,9 +90,14 @@ type SQLiteOptions struct {
 	// BusyTimeout 会应用到 SQLite busy_timeout。
 	BusyTimeout time.Duration
 	// CacheSizeKB sets the SQLite page cache size in KB.
+	// Zero lets prepareSQLiteConfig fill a small default (4 MiB).
 	//
 	// CacheSizeKB 设置 SQLite 页缓存大小，单位为 KB。
+	// 零值由 prepareSQLiteConfig 填成较小的默认值（4 MiB）。
 	CacheSizeKB int
+	// ReadCacheSizeKB sets the page-cache budget for each dedicated read
+	// connection. Zero reuses CacheSizeKB for backward compatibility.
+	ReadCacheSizeKB int
 	// PageSize sets SQLite page_size when positive.
 	//
 	// PageSize 为正数时设置 SQLite page_size。
@@ -89,15 +106,19 @@ type SQLiteOptions struct {
 	//
 	// TempStoreMemory 启用基于内存的临时存储。
 	TempStoreMemory bool
-	// MMapSizeBytes sets SQLite mmap_size in bytes.
+	// MMapSizeBytes sets SQLite mmap_size in bytes. Zero disables mmap so
+	// pages live only in the page cache instead of also in a file mapping.
 	//
 	// MMapSizeBytes 设置 SQLite mmap_size，单位为字节。
+	// 零值关闭 mmap，热页只留在页缓存里，避免和映射区重复占 RSS。
 	MMapSizeBytes int64
 	// WALAutoCheckpoint sets the SQLite WAL auto-checkpoint page count.
 	//
 	// WALAutoCheckpoint 设置 SQLite WAL 自动 checkpoint 页数。
 	WALAutoCheckpoint int
-	// JournalSizeLimitBytes caps the WAL retained after checkpoints.
+	// JournalSizeLimitBytes caps the WAL file retained after checkpoints.
+	//
+	// JournalSizeLimitBytes 限制 checkpoint 后保留的 SQLite WAL 文件大小。
 	JournalSizeLimitBytes int64
 	// ReadPoolSize, when > 0, opens a second read-only connection pool with
 	// this many connections for SELECT-style calls. SQLite serializes writes,
@@ -111,6 +132,9 @@ type SQLiteOptions struct {
 	// 单主连接的同时提升读取吞吐。0（默认值）表示所有调用共享单个主连接池，
 	// 保留之前的单连接行为。
 	ReadPoolSize int
+	// HeavyReadConcurrency bounds decode-heavy historical Series calls. Zero
+	// derives the limit from ReadPoolSize and one disables parallel heavy reads.
+	HeavyReadConcurrency int
 }
 
 // SQLitePerformanceProfile names SQLite durability and performance presets.
@@ -158,27 +182,11 @@ func DefaultConfig(driver Driver, dsn string) Config {
 		SQLite: SQLiteOptions{
 			PerformanceProfile:    SQLiteProfileBalanced,
 			BusyTimeout:           5 * time.Second,
-			// 16 MB per connection: the rollup read plans walk one time range at a
-			// time, and a small page cache turns that walk into repeated pager
-			// fetches. Override with WithSQLiteCacheSizeKB when memory is tighter.
-			//
-			// 每连接 16 MB：rollup 读计划按时间窗连续扫描，页缓存过小会让扫描不断
-			// 重复取页。内存更紧张时可用 WithSQLiteCacheSizeKB 覆盖。
-			CacheSizeKB:           16 * 1024,
-			TempStoreMemory:       false,
+			CacheSizeKB:           4 * 1024,
+			TempStoreMemory:       true,
 			MMapSizeBytes:         0,
-			WALAutoCheckpoint:     4000,
-			JournalSizeLimitBytes: 4 * 1024 * 1024,
-		},
-		RollupPolicy: RollupPolicy{
-			RawRetention: 10 * time.Minute,
-			Tiers: []RollupTier{
-				{Interval: time.Minute, Retention: 600 * time.Minute},
-				{Interval: 5 * time.Minute, Retention: 600 * 5 * time.Minute},
-				{Interval: time.Hour, Retention: 600 * time.Hour},
-				{Interval: 24 * time.Hour, Retention: 100 * 365 * 24 * time.Hour},
-			},
-			Compression: 30,
+			WALAutoCheckpoint:     256,
+			JournalSizeLimitBytes: 1024 * 1024,
 		},
 	}
 }
@@ -245,10 +253,6 @@ func SQLiteConfig(dsn string) Config {
 	// is honored instead of being mistaken for "unset".
 	cfg.MaxOpenConns = 1
 	cfg.MaxIdleConns = 1
-	// SQLite benefits from warm page caches. Unlike client/server backends,
-	// rotating its local file connections only adds churn, so the default keeps
-	// them until the Store closes. Callers can still set a lifetime explicitly.
-	cfg.ConnMaxLifetime = 0
 	return cfg
 }
 
@@ -290,6 +294,13 @@ func WithTablePrefix(prefix string) Option {
 func WithAutoMigrate(enabled bool) Option {
 	return func(c *Config) {
 		c.AutoMigrate = enabled
+	}
+}
+
+// WithMigrationProgress observes automatic schema migration progress.
+func WithMigrationProgress(progress MigrationProgressFunc) Option {
+	return func(c *Config) {
+		c.MigrationProgress = progress
 	}
 }
 
@@ -356,6 +367,13 @@ func WithSQLiteCacheSizeKB(kb int) Option {
 	}
 }
 
+// WithSQLiteReadCacheSizeKB sets the per-connection cache for the read pool.
+func WithSQLiteReadCacheSizeKB(kb int) Option {
+	return func(c *Config) {
+		c.SQLite.ReadCacheSizeKB = kb
+	}
+}
+
 // WithSQLiteMMapSize sets SQLite mmap_size.
 //
 // WithSQLiteMMapSize 设置 SQLite mmap_size。
@@ -392,7 +410,7 @@ func WithSQLiteWALAutoCheckpoint(pages int) Option {
 	}
 }
 
-// WithSQLiteJournalSizeLimit sets the WAL bytes retained after checkpoints.
+// WithSQLiteJournalSizeLimit sets the WAL size retained after checkpoints.
 func WithSQLiteJournalSizeLimit(bytes int64) Option {
 	return func(c *Config) {
 		c.SQLite.JournalSizeLimitBytes = bytes
@@ -413,12 +431,28 @@ func WithSQLiteReadPool(n int) Option {
 	}
 }
 
+// WithSQLiteHeavyReadConcurrency limits simultaneous historical decodes.
+func WithSQLiteHeavyReadConcurrency(n int) Option {
+	return func(c *Config) {
+		c.SQLite.HeavyReadConcurrency = n
+		c.HeavyReadConcurrency = n
+	}
+}
+
+// WithHeavyReadConcurrency limits simultaneous historical scans on every
+// backend. It does not split one scan into per-node goroutines.
+func WithHeavyReadConcurrency(n int) Option {
+	return func(c *Config) {
+		c.HeavyReadConcurrency = n
+	}
+}
+
 // WithRollupPolicy sets the downsampling/retention ladder. Compact uses it to
 // build rollup tiers (each progressively coarser and longer-lived) and to age
-// out expired summary tiers.
+// out raw points and expired tiers.
 //
 // WithRollupPolicy 设置降采样与保留时间阶梯；Compact 会据此构建逐级
-// 更粗、保留更久的 rollup，并清理过期层级。
+// 更粗、保留更久的 rollup，并清理过期原始点和过期层级。
 func WithRollupPolicy(p RollupPolicy) Option {
 	return func(c *Config) {
 		c.RollupPolicy = p
@@ -448,24 +482,17 @@ func (c Config) Validate() error {
 	if c.DB == nil && strings.TrimSpace(c.DSN) == "" {
 		return fmt.Errorf("%w: dsn is required when db is not supplied", ErrInvalidArgument)
 	}
+	if c.Driver == DriverMySQL && c.DB == nil {
+		if _, err := sanitizeMySQLDSN(c.DSN); err != nil {
+			return err
+		}
+	}
 	if c.TablePrefix == "" {
 		return fmt.Errorf("%w: table prefix cannot be empty", ErrInvalidArgument)
 	}
 	for _, r := range c.TablePrefix {
 		if !(r == '_' || r >= '0' && r <= '9' || r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z') {
 			return fmt.Errorf("%w: table prefix must contain only letters, digits, and underscores", ErrInvalidArgument)
-		}
-	}
-	// Bound generated index names to the backend identifier limit. Restructure
-	// performs the stricter check required by its temporary "rebuild_" prefix.
-	switch c.Driver {
-	case DriverMySQL:
-		if len(c.TablePrefix) > 35 {
-			return fmt.Errorf("%w: table prefix is too long for MySQL identifiers", ErrInvalidArgument)
-		}
-	case DriverPostgreSQL:
-		if len(c.TablePrefix) > 34 {
-			return fmt.Errorf("%w: table prefix is too long for PostgreSQL identifiers", ErrInvalidArgument)
 		}
 	}
 	if err := c.RollupPolicy.Validate(); err != nil {
@@ -494,7 +521,11 @@ func (c Config) driverName() string {
 //
 // sqliteFileDSN 将文件路径转换为 SQLite file: DSN。
 func sqliteFileDSN(path string) string {
-	return "file:" + filepath.ToSlash(path) + "?cache=shared&mode=rwc"
+	// WAL already lets independent connection caches read concurrently with the
+	// single writer. SQLite shared-cache mode adds table-level locks for which
+	// busy_timeout is ineffective, causing avoidable SQLITE_LOCKED errors while
+	// V4 blocks are sealed.
+	return "file:" + filepath.ToSlash(path) + "?mode=rwc&_txlock=immediate"
 }
 
 // appendSQLiteDSNParam appends a query parameter to a SQLite DSN.
@@ -505,4 +536,53 @@ func appendSQLiteDSNParam(dsn, key, value string) string {
 		return dsn + "&" + url.QueryEscape(key) + "=" + url.QueryEscape(value)
 	}
 	return dsn + "?" + url.QueryEscape(key) + "=" + url.QueryEscape(value)
+}
+
+func setSQLiteDSNParam(dsn, key, value string) string {
+	base, rawQuery, found := strings.Cut(dsn, "?")
+	if !found {
+		return base + "?" + url.QueryEscape(key) + "=" + url.QueryEscape(value)
+	}
+	query, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return appendSQLiteDSNParam(dsn, key, value)
+	}
+	query.Set(key, value)
+	return base + "?" + query.Encode()
+}
+
+// sanitizeMySQLDSN parses a MySQL DSN, rejects any attempt to enable
+// AllowAllFiles / allowAllFiles (LOCAL INFILE arbitrary file read), and forces
+// AllowAllFiles=false and AllowOldPasswords=false via FormatDSN().
+func sanitizeMySQLDSN(dsn string) (string, error) {
+	if _, rawQuery, hasQuery := strings.Cut(dsn, "?"); hasQuery {
+		for _, pair := range strings.Split(rawQuery, "&") {
+			if pair == "" {
+				continue
+			}
+			rawKey, _, _ := strings.Cut(pair, "=")
+			key, err := url.QueryUnescape(rawKey)
+			if err != nil {
+				key = rawKey
+			}
+			if strings.EqualFold(strings.TrimSpace(key), "allowAllFiles") {
+				return "", fmt.Errorf("%w: mysql allowAllFiles parameter is not permitted", ErrInvalidArgument)
+			}
+		}
+	}
+	parsed, err := mysql.ParseDSN(dsn)
+	if err != nil {
+		return "", fmt.Errorf("%w: invalid mysql dsn: %v", ErrInvalidArgument, err)
+	}
+	if parsed.AllowAllFiles {
+		return "", fmt.Errorf("%w: mysql AllowAllFiles is not permitted", ErrInvalidArgument)
+	}
+	for key := range parsed.Params {
+		if strings.EqualFold(strings.TrimSpace(key), "allowAllFiles") {
+			return "", fmt.Errorf("%w: mysql allowAllFiles parameter is not permitted", ErrInvalidArgument)
+		}
+	}
+	parsed.AllowAllFiles = false
+	parsed.AllowOldPasswords = false
+	return parsed.FormatDSN(), nil
 }

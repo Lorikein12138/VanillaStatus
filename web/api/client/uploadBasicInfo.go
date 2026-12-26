@@ -3,9 +3,9 @@ package client
 import (
 	"net"
 
-	"github.com/komari-monitor/komari/database/clients"
-	"github.com/komari-monitor/komari/internal/config"
-	"github.com/komari-monitor/komari/utils/geoip"
+	"github.com/nuomiiiii/lite/database/clients"
+	"github.com/nuomiiiii/lite/pkg/config"
+	"github.com/nuomiiiii/lite/utils/geoip"
 )
 
 func getClientIPType(ip net.IP) int {
@@ -15,15 +15,25 @@ func getClientIPType(ip net.IP) int {
 	}
 	if ip.To4() == nil {
 		return 1
+	} else {
+		return 0
 	}
-	return 0
 }
 
 func saveClientBasicInfo(info map[string]interface{}, uuid string, fallbackIP string) error {
+	monthRotate, reportsMonthRotate := info["month_rotate"]
+	delete(info, "month_rotate")
+	delete(info, "remote_control_protected")
 	info["uuid"] = uuid
 	applyFallbackClientIP(info, fallbackIP)
 	appendClientRegionFromGeoIP(info)
-	return clients.SaveClientInfo(info)
+	if err := clients.SaveClientInfo(info); err != nil {
+		return err
+	}
+	if reportsMonthRotate {
+		return clients.AdoptTrafficResetDay(uuid, monthRotate)
+	}
+	return nil
 }
 
 func applyFallbackClientIP(info map[string]interface{}, fallbackIP string) {

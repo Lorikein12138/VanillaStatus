@@ -5,16 +5,53 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/gin-gonic/gin"
-	"github.com/komari-monitor/komari/database/dbcore"
-	"github.com/komari-monitor/komari/database/models"
-	"github.com/komari-monitor/komari/internal/config"
-	"github.com/komari-monitor/komari/internal/managedconfig"
-	"github.com/komari-monitor/komari/internal/metricstore"
-	logger "github.com/komari-monitor/komari/utils/log"
-	"github.com/komari-monitor/komari/web/public"
+	"github.com/nuomiiiii/lite/database/dbcore"
+	"github.com/nuomiiiii/lite/database/managedconfig"
+	"github.com/nuomiiiii/lite/database/metricstore"
+	"github.com/nuomiiiii/lite/database/models"
+	"github.com/nuomiiiii/lite/pkg/config"
+	"github.com/nuomiiiii/lite/pkg/thememanifest"
+	logger "github.com/nuomiiiii/lite/utils/log"
+	"gorm.io/gorm"
 )
+
+const liteThemeShort = "lite-theme"
+
+func migrateLiteThemeConfiguration(db *gorm.DB) error {
+	var target models.ThemeConfiguration
+	if result := db.Where("short = ?", liteThemeShort).Limit(1).Find(&target); result.Error != nil {
+		return result.Error
+	}
+	if strings.TrimSpace(target.Data) != "" && strings.TrimSpace(target.Data) != "{}" {
+		return nil
+	}
+
+	for _, legacyShort := range []string{"lite-theme-default", "nezha"} {
+		var source models.ThemeConfiguration
+		result := db.Where("short = ?", legacyShort).Limit(1).Find(&source)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 || strings.TrimSpace(source.Data) == "" {
+			continue
+		}
+
+		var legacySettings map[string]any
+		if err := json.Unmarshal([]byte(source.Data), &legacySettings); err != nil {
+			continue
+		}
+		data, err := json.Marshal(legacySettings)
+		if err != nil {
+			return err
+		}
+		target = models.ThemeConfiguration{Short: liteThemeShort, Data: string(data)}
+		return db.Where("short = ?", liteThemeShort).Assign(target).FirstOrCreate(&target).Error
+	}
+	return nil
+}
 
 func GetPublicInfo() (map[string]interface{}, error) {
 	cstPtr, err := config.GetManyAs[config.Settings]()
@@ -34,13 +71,13 @@ func GetPublicInfo() (map[string]interface{}, error) {
 
 	// Apply defaults only when a key is missing.
 	if !hasKey("sitename") {
-		cst.Sitename = "Komari"
+		cst.Sitename = config.DefaultSitename
 	}
 	if !hasKey("description") {
-		cst.Description = "Komari Monitor, a simple server monitoring tool."
+		cst.Description = config.DefaultSiteDescription
 	}
 	if !hasKey("theme") {
-		cst.Theme = "default"
+		cst.Theme = "lite-theme"
 	}
 	if !hasKey("o_auth_provider") {
 		cst.OAuthProvider = "github"
@@ -49,10 +86,10 @@ func GetPublicInfo() (map[string]interface{}, error) {
 	// Fallback defaults if we couldn't enumerate keys.
 	if allErr != nil {
 		if cst.Sitename == "" {
-			cst.Sitename = "Komari"
+			cst.Sitename = config.DefaultSitename
 		}
 		if cst.Description == "" {
-			cst.Description = "Komari Monitor, a simple server monitoring tool."
+			cst.Description = config.DefaultSiteDescription
 		}
 	}
 	retention, err := metricstore.GetRetentionSummary(context.Background())
@@ -60,6 +97,11 @@ func GetPublicInfo() (map[string]interface{}, error) {
 		return nil, err
 	}
 	db := dbcore.GetDBInstance()
+	if cst.Theme == liteThemeShort {
+		if err := migrateLiteThemeConfiguration(db); err != nil {
+			return nil, err
+		}
+	}
 	tc := models.ThemeConfiguration{}
 	err = db.Model(&models.ThemeConfiguration{}).Where("short = ?", cst.Theme).First(&tc).Error
 	if err != nil {
@@ -70,19 +112,37 @@ func GetPublicInfo() (map[string]interface{}, error) {
 	if err != nil {
 		logger.Infof("database", "%v", err)
 	}
-	items := themeConfigurationItems(cst.Theme)
-	if cst.Theme != "default" {
-		for _, item := range items {
-			if item.Key == "" {
-				continue
-			}
-			if _, exists := tc_data[item.Key]; !exists {
-				tc_data[item.Key] = managedconfig.DefaultValue(item)
+	// Try to load theme declaration file and merge defaults for managed configuration
+	// Prefer Lite-theme.json, then komari-theme.json for installed Komari packages.
+	if cst.Theme != "" && cst.Theme != "default" {
+		themeConfigPath, ok := thememanifest.FindInDir(filepath.Join("./data/theme", cst.Theme))
+		if ok {
+			b, err := os.ReadFile(themeConfigPath)
+			if err == nil {
+				var themeDecl struct {
+					Configuration struct {
+						Type string                                 `json:"type"`
+						Data []models.ManagedThemeConfigurationItem `json:"data"`
+					} `json:"configuration"`
+				}
+				if err := json.Unmarshal(b, &themeDecl); err == nil {
+					if themeDecl.Configuration.Type == "managed" {
+						for _, item := range themeDecl.Configuration.Data {
+							if item.Key == "" {
+								continue
+							}
+							// missing
+							if _, exists := tc_data[item.Key]; !exists {
+								tc_data[item.Key] = managedconfig.DefaultValue(item)
+							}
+						}
+						if err := managedconfig.ResolveForOutput(db, tc_data, themeDecl.Configuration.Data); err != nil {
+							return nil, err
+						}
+					}
+				}
 			}
 		}
-	}
-	if err := managedconfig.ResolveForOutput(tc_data, items); err != nil {
-		return nil, err
 	}
 
 	return gin.H{
@@ -93,28 +153,25 @@ func GetPublicInfo() (map[string]interface{}, error) {
 		"oauth_enable":              cst.OAuthEnabled,
 		"oauth_provider":            cst.OAuthProvider,
 		"disable_password_login":    cst.DisablePasswordLogin,
+		"passkey_login":             passkeyLoginEnabled(db),
 		"cors_origin_check_enabled": cst.CorsOriginCheckEnabled,
 		"record_enabled":            retention.AllPositive, // 兼容旧版本主题
 		"record_preserve_time":      retention.MaxDays * 24,
 		"ping_record_preserve_time": retention.MaxDays * 24,
 		"private_site":              cst.PrivateSite,
+		"visitor_audit_enabled":     cst.VisitorAuditEnabled,
 		"theme":                     cst.Theme,
 		"theme_settings":            tc_data,
 	}, nil
 }
 
-func themeConfigurationItems(short string) []models.ManagedThemeConfigurationItem {
-	var manifest models.Theme
-	if short == "default" {
-		data, err := public.PublicFS.ReadFile("defaultTheme/komari-theme.json")
-		if err != nil || json.Unmarshal(data, &manifest) != nil {
-			return nil
-		}
-	} else {
-		data, err := os.ReadFile(filepath.Join("./data/theme", short, "komari-theme.json"))
-		if err != nil || json.Unmarshal(data, &manifest) != nil {
-			return nil
-		}
+func passkeyLoginEnabled(db *gorm.DB) bool {
+	if db == nil {
+		return false
 	}
-	return managedconfig.Items(manifest.Configuration)
+	var n int64
+	if err := db.Model(&models.PasskeyCredential{}).Count(&n).Error; err != nil {
+		return false
+	}
+	return n > 0
 }

@@ -2,16 +2,20 @@ package jsonrpc
 
 import (
 	"context"
-	"fmt"
 	"strings"
+	"time"
 
-	"github.com/komari-monitor/komari/database/auditlog"
-	"github.com/komari-monitor/komari/database/clients"
-	"github.com/komari-monitor/komari/database/models"
-	"github.com/komari-monitor/komari/database/records"
-	"github.com/komari-monitor/komari/internal/metricstore"
-	"github.com/komari-monitor/komari/pkg/rpc"
-	agent_runtime "github.com/komari-monitor/komari/web/agent"
+	"github.com/nuomiiiii/lite/database/auditlog"
+	"github.com/nuomiiiii/lite/database/clients"
+	"github.com/nuomiiiii/lite/database/metricstore"
+	d_notification "github.com/nuomiiiii/lite/database/notification"
+	"github.com/nuomiiiii/lite/database/records"
+	"github.com/nuomiiiii/lite/pkg/rpc"
+	v2 "github.com/nuomiiiii/lite/protocol/v2"
+	logger "github.com/nuomiiiii/lite/utils/log"
+	"github.com/nuomiiiii/lite/utils/notifier"
+	agent_runtime "github.com/nuomiiiii/lite/web/agent"
+	remote_api "github.com/nuomiiiii/lite/web/api/remote"
 )
 
 // admin.client.go
@@ -64,12 +68,27 @@ func init() {
 		},
 		Returns: "{ token: string }",
 	})
+	rpc.MarkSensitive("admin:getClientToken")
+	RegisterWithGroupAndMeta("rotateClientToken", rpc.RoleAdmin, adminRotateClientToken, &rpc.MethodMeta{
+		Name:    "admin:rotateClientToken",
+		Summary: "Rotate a client token with a transition period",
+		Params: []rpc.ParamMeta{
+			{Name: "uuid", Type: "string", Required: true, Description: "Client UUID"},
+		},
+		Returns: "{ token: string, previous_token_expires_at: string }",
+	})
+	rpc.MarkSensitive("admin:rotateClientToken")
 	RegisterWithGroupAndMeta("clearRecords", rpc.RoleAdmin, adminClearRecords, &rpc.MethodMeta{
 		Name:    "admin:clearRecords",
 		Summary: "Delete all load records",
 		Returns: "null",
 	})
 }
+
+var (
+	lookupAdminClient = clients.GetClientByUUID
+	listAdminClients  = clients.GetAllClientBasicInfo
+)
 
 // auditActor 从上下文提取审计用的 actor UUID 与来源 IP。
 func auditActor(ctx context.Context) (uuid, ip string) {
@@ -98,12 +117,15 @@ func adminAddClient(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.Jso
 	if err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, err.Error(), nil)
 	}
-	clientName := strings.TrimSpace(params.Name)
-	if clientName == "" && len(uuid) >= 8 {
-		clientName = "client_" + uuid[:8]
+	if err := d_notification.AddDefaultOnClientUUID(uuid); err != nil {
+		logger.ErrorArgs("clients", "Failed to apply default-on load notifications to new client:", err)
+	}
+	name := strings.TrimSpace(params.Name)
+	if name == "" {
+		name = uuid
 	}
 	actor, ip := auditActor(ctx)
-	auditlog.Log(ip, actor, "Create client: "+auditlog.FormatClient(clientName, uuid), "info")
+	auditlog.Event(ip, actor, "info", "audit.client_create", map[string]string{"name": name})
 	return map[string]any{"uuid": uuid, "token": token}, nil
 }
 
@@ -116,78 +138,30 @@ func adminEditClient(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.Js
 	if uuid == "" {
 		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid or missing UUID", nil)
 	}
-	submitted := make(map[string]any, len(update))
-	for k, v := range update {
-		submitted[k] = v
-	}
-	beforeClient, errBefore := clients.GetClientByUUID(uuid)
-	if err := clients.SaveClient(update); err != nil {
+	dispatch, err := clients.SaveClientForDispatch(update)
+	if err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, err.Error(), nil)
 	}
-	afterClient, errAfter := clients.GetClientByUUID(uuid)
-
-	clientName := ""
-	switch {
-	case errAfter == nil && strings.TrimSpace(afterClient.Name) != "":
-		clientName = afterClient.Name
-	case errBefore == nil && strings.TrimSpace(beforeClient.Name) != "":
-		clientName = beforeClient.Name
-	default:
-		if n, ok := submitted["name"].(string); ok {
-			clientName = n
+	_, dayChanged := update["traffic_reset_day"]
+	_, timeChanged := update["traffic_reset_time"]
+	_, tzChanged := update["traffic_reset_timezone"]
+	if dayChanged || timeChanged || tzChanged {
+		if dispatch.RuntimeChanged {
+			_, sent, _ := agent_runtime.DispatchV2Config(uuid, dispatch.Config)
+			if sent {
+				if _, markErr := clients.MarkDeploymentConfigSent(uuid, dispatch.Delivery.Revision); markErr != nil {
+					return nil, rpc.MakeError(rpc.InternalError, "Failed to update deployment delivery state: "+markErr.Error(), nil)
+				}
+			}
+		} else if !dispatch.HasProfile {
+			if clientInfo, err := clients.GetClientByUUID(uuid); err == nil && clientInfo.TrafficResetDay != nil {
+				agent_runtime.DispatchV2Event(uuid, v2.MethodAgentConfig, clients.AgentMonthRotateConfig(clientInfo))
+			}
 		}
 	}
-	clientLabel := auditlog.FormatClient(clientName, uuid)
-
-	var beforeMap map[string]any
-	if errBefore == nil {
-		beforeMap = clientAuditSnapshot(beforeClient)
-	}
-	changedKeys, diffLines := auditlog.FormatDiff(beforeMap, submitted, "uuid", "updated_at")
-	summary := fmt.Sprintf("Edit client: %s", clientLabel)
-	if len(changedKeys) > 0 {
-		summary = fmt.Sprintf("Edit client: %s (%s)", clientLabel, strings.Join(changedKeys, ", "))
-	} else {
-		summary = fmt.Sprintf("Edit client: %s (no effective changes)", clientLabel)
-	}
 	actor, ip := auditActor(ctx)
-	auditlog.Log(ip, actor, auditlog.JoinLines(summary, diffLines...), "info")
+	auditlog.Event(ip, actor, "info", "audit.client_edit", map[string]string{"name": clients.DisplayName(uuid)})
 	return nil, nil
-}
-
-func clientAuditSnapshot(c models.Client) map[string]any {
-	return map[string]any{
-		"token":              c.Token,
-		"name":               c.Name,
-		"cpu_name":           c.CpuName,
-		"virtualization":     c.Virtualization,
-		"arch":               c.Arch,
-		"cpu_cores":          c.CpuCores,
-		"cpu_physical_cores": c.CpuPhysicalCores,
-		"os":                 c.OS,
-		"kernel_version":     c.KernelVersion,
-		"gpu_name":           c.GpuName,
-		"ipv4":               c.IPv4,
-		"ipv6":               c.IPv6,
-		"region":             c.Region,
-		"remark":             c.Remark,
-		"public_remark":      c.PublicRemark,
-		"mem_total":          c.MemTotal,
-		"swap_total":         c.SwapTotal,
-		"disk_total":         c.DiskTotal,
-		"version":            c.Version,
-		"weight":             c.Weight,
-		"price":              c.Price,
-		"billing_cycle":      c.BillingCycle,
-		"auto_renewal":       c.AutoRenewal,
-		"currency":           c.Currency,
-		"expired_at":         c.ExpiredAt,
-		"group":              c.Group,
-		"tags":               c.Tags,
-		"hidden":             c.Hidden,
-		"traffic_limit":      c.TrafficLimit,
-		"traffic_limit_type": c.TrafficLimitType,
-	}
 }
 
 func adminRemoveClient(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
@@ -198,33 +172,22 @@ func adminRemoveClient(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 	if params.UUID == "" {
 		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid or missing UUID", nil)
 	}
-	existing, existingErr := clients.GetClientByUUID(params.UUID)
-	if err := clients.DeleteClient(params.UUID); err != nil {
-		return nil, rpc.MakeError(rpc.InternalError, "Failed to delete client"+err.Error(), nil)
-	}
-	metricstore.DeleteEntityAsync(params.UUID)
-	actor, ip := auditActor(ctx)
-	clientLabel := params.UUID
-	meta := make([]string, 0, 3)
-	if existingErr == nil {
-		clientLabel = auditlog.FormatClient(existing.Name, params.UUID)
-		if strings.TrimSpace(existing.Group) != "" {
-			meta = append(meta, "group="+existing.Group)
-		}
-		if strings.TrimSpace(existing.Region) != "" {
-			meta = append(meta, "region="+existing.Region)
-		}
-		if strings.TrimSpace(existing.IPv4) != "" {
-			meta = append(meta, "ipv4="+existing.IPv4)
-		}
-	}
-	msg := "Delete client: " + clientLabel
-	if len(meta) > 0 {
-		msg += " (" + strings.Join(meta, ", ") + ")"
-	}
-	auditlog.Log(ip, actor, msg, "warn")
+	clientName := clients.DisplayName(params.UUID)
+	metricstore.BlockEntityWrites(params.UUID)
+	remote_api.CloseClientSessions(params.UUID)
 	agent_runtime.DeleteConnectedClients(params.UUID)
-	agent_runtime.DeleteLatestReport(params.UUID)
+	notifier.ForgetClient(params.UUID)
+	if err := clients.DeleteClient(params.UUID); err != nil {
+		return nil, rpc.MakeError(rpc.InternalError, "Failed to delete client: "+err.Error(), nil)
+	}
+	remote_api.CloseClientSessions(params.UUID)
+	agent_runtime.DeleteConnectedClients(params.UUID)
+	if err := d_notification.ReloadLoadNotificationSchedule(); err != nil {
+		return nil, rpc.MakeError(rpc.InternalError, "Client deleted but failed to reload load notification schedule: "+err.Error(), nil)
+	}
+	notifier.ForgetClient(params.UUID)
+	actor, ip := auditActor(ctx)
+	auditlog.Event(ip, actor, "warn", "audit.client_delete", map[string]string{"name": clientName})
 	return nil, nil
 }
 
@@ -236,22 +199,41 @@ func adminGetClient(_ context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonR
 	if params.UUID == "" {
 		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid or missing UUID", nil)
 	}
-	result, err := clients.GetClientByUUID(params.UUID)
+	result, err := lookupAdminClient(params.UUID)
 	if err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, err.Error(), nil)
 	}
-	return result, nil
+	return clientWithoutToken(result), nil
 }
 
-func adminListClients(_ context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
-	cls, err := clients.GetAllClientBasicInfo()
+func adminListClients(_ context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+	var params struct {
+		View string `json:"view"`
+	}
+	if req != nil {
+		req.BindParams(&params)
+	}
+	cls, err := listAdminClients()
 	if err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, err.Error(), nil)
 	}
-	return cls, nil
+	sanitized := clientsWithoutTokens(cls)
+	if strings.EqualFold(strings.TrimSpace(params.View), "summary") {
+		for i := range sanitized {
+			sanitized[i].PublicRemark = ""
+			sanitized[i].CpuName = ""
+			sanitized[i].GpuName = ""
+			sanitized[i].KernelVersion = ""
+			sanitized[i].Virtualization = ""
+		}
+	}
+	return sanitized, nil
 }
 
-func adminGetClientToken(_ context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+func adminGetClientToken(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+	if err := denyAPIKey(ctx); err != nil {
+		return nil, err
+	}
 	var params struct {
 		UUID string `json:"uuid"`
 	}
@@ -263,7 +245,29 @@ func adminGetClientToken(_ context.Context, req *rpc.JsonRpcRequest) (any, *rpc.
 	if err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, err.Error(), nil)
 	}
+	actor, ip := auditActor(ctx)
+	auditlog.Event(ip, actor, "info", "audit.client_token_view", map[string]string{"name": clients.DisplayName(params.UUID)})
 	return map[string]any{"token": token}, nil
+}
+
+func adminRotateClientToken(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
+	if err := denyAPIKey(ctx); err != nil {
+		return nil, err
+	}
+	var params struct {
+		UUID string `json:"uuid"`
+	}
+	req.BindParams(&params)
+	if params.UUID == "" {
+		return nil, rpc.MakeError(rpc.InvalidParams, "Invalid or missing UUID", nil)
+	}
+	token, expiresAt, err := clients.RotateClientToken(params.UUID, 24*time.Hour)
+	if err != nil {
+		return nil, rpc.MakeError(rpc.InternalError, err.Error(), nil)
+	}
+	actor, ip := auditActor(ctx)
+	auditlog.Event(ip, actor, "warn", "audit.client_token_rotate", map[string]string{"name": clients.DisplayName(params.UUID)})
+	return map[string]any{"token": token, "previous_token_expires_at": expiresAt}, nil
 }
 
 func adminClearRecords(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
@@ -271,6 +275,6 @@ func adminClearRecords(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.Js
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to delete Record"+err.Error(), nil)
 	}
 	actor, ip := auditActor(ctx)
-	auditlog.Log(ip, actor, "Clear load records (all clients)", "warn")
+	auditlog.Event(ip, actor, "warn", "audit.records_clear", nil)
 	return nil, nil
 }

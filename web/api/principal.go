@@ -7,9 +7,8 @@ package api
 
 import (
 	"github.com/gin-gonic/gin"
-	"github.com/komari-monitor/komari/database/accounts"
-	"github.com/komari-monitor/komari/database/clients"
-	"github.com/komari-monitor/komari/pkg/rpc"
+	"github.com/nuomiiiii/lite/database/accounts"
+	"github.com/nuomiiiii/lite/pkg/rpc"
 )
 
 // principalContextKey 是 principal 在 gin.Context 中的存储键。
@@ -26,13 +25,16 @@ func IdentifyPrincipal(c *gin.Context) *rpc.Principal {
 	// 2. Session(管理员用户)
 	if session, err := c.Cookie("session_token"); err == nil && session != "" {
 		if uuid, err := accounts.GetSession(session); err == nil && uuid != "" {
-			return rpc.NewUserPrincipal(uuid)
+			if _, uerr := accounts.GetUserByUUID(uuid); uerr == nil {
+				return rpc.NewUserPrincipal(uuid)
+			}
+			return rpc.NewAnonymousPrincipal()
 		}
 	}
 
 	// 3. Client Token(agent 客户端)
 	if token := extractClientToken(c); token != "" {
-		if uuid, err := clients.GetClientUUIDByToken(token); err == nil {
+		if uuid, err := checkTokenAndGetUUID(token); err == nil && uuid != "" {
 			return rpc.NewAgentPrincipal(uuid)
 		}
 	}
@@ -48,7 +50,10 @@ func SetPrincipal(c *gin.Context, p *rpc.Principal) {
 
 // GetPrincipal 读取已识别的主体;若中间件未运行则返回 nil。
 func GetPrincipal(c *gin.Context) *rpc.Principal {
-	p, _ := c.Get(principalContextKey)
-	principal, _ := p.(*rpc.Principal)
-	return principal
+	if v, ok := c.Get(principalContextKey); ok {
+		if p, ok := v.(*rpc.Principal); ok {
+			return p
+		}
+	}
+	return nil
 }

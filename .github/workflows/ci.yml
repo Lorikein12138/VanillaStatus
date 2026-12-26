@@ -4,30 +4,21 @@ on:
   pull_request:
     branches: [master]
     types: [opened, synchronize, reopened]
-  push:
-    branches: [master]
-    paths:
-      - 'go.mod'
-      - 'go.sum'
-      - 'frontend/**'
-      - 'scripts/build-default-theme.sh'
-      - 'Dockerfile'
-      - '.github/workflows/ci.yml'
-  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
+  group: ci-pr-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
   backend-checks:
     name: Backend Checks
-    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/master'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
+    env:
+      CGO_ENABLED: '1'
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -38,29 +29,28 @@ jobs:
         with:
           node-version: '24'
           package-manager-cache: false
-      # The pinned frontend commit is declared in the script, and the patch can change its lockfile.
-      # Cache only content-addressed npm downloads, leaving installation and build unconditional.
-      - name: Restore npm downloads
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.npm/_cacache
-          key: npm-${{ runner.os }}-${{ runner.arch }}-node24-${{ hashFiles('scripts/build-default-theme.sh', 'frontend/default-theme.patch') }}
-          restore-keys: |
-            npm-${{ runner.os }}-${{ runner.arch }}-node24-
+      - name: Build Lite system UI
+        env:
+          WEB_TAG: '2.4.0'
+          WEB_REVISION: 7c9e26ac34a4760d41a85e575164440b227abab1
+        run: |
+          ui_dir="$RUNNER_TEMP/Lite-web"
+          git clone --depth 1 --branch "$WEB_TAG" https://github.com/nuomiiiii/Lite-web.git "$ui_dir"
+          test "$(git -C "$ui_dir" rev-parse HEAD)" = "$WEB_REVISION"
+          (
+            cd "$ui_dir"
+            npm ci
+            VITE_SYSTEM_UI_BUILD=1 VITE_BASE_URL=/system-assets/ npm run build
+            grep -Fq '/system-assets/' dist/index.html
+          )
+          cp -R "$ui_dir/dist" web/public/systemUI/
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - name: Build default theme
-        run: |
-          if ! command -v zstd >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y zstd
-          fi
-          bash scripts/build-default-theme.sh
       - name: Run Go vet
         run: go vet ./...
       - name: Run Go tests
         run: go test ./... -count=1 -timeout 10m
       - name: Build server
-        run: go build -o "$RUNNER_TEMP/vanillastatus" .
+        run: go build -trimpath -o "$RUNNER_TEMP/Lite" .

@@ -6,7 +6,7 @@ import (
 	"net/http"
 
 	"github.com/gin-gonic/gin"
-	"github.com/komari-monitor/komari/pkg/rpc"
+	"github.com/nuomiiiii/lite/pkg/rpc"
 )
 
 // bridge.go
@@ -68,6 +68,7 @@ func Bind(method string, opts ...BindOption) gin.HandlerFunc {
 			c.JSON(http.StatusBadRequest, gin.H{"status": "error", "message": "Invalid or missing request body"})
 			return
 		}
+		applyTokenResponseHeaders(c, method)
 		resp := CallFromGin(c, method, params)
 		renderResponse(c, cfg, resp)
 	}
@@ -119,16 +120,6 @@ func rpcErrorHTTPStatus(code int) int {
 		return http.StatusUnauthorized
 	case rpc.NotFound:
 		return http.StatusNotFound
-	case rpc.AlreadyExists:
-		return http.StatusConflict
-	case rpc.DeadlineExceeded:
-		return http.StatusGatewayTimeout
-	case rpc.Unavailable:
-		return http.StatusServiceUnavailable
-	case rpc.Unimplemented:
-		return http.StatusNotImplemented
-	case rpc.Cancelled:
-		return http.StatusRequestTimeout
 	default:
 		return http.StatusInternalServerError
 	}

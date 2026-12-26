@@ -13,7 +13,7 @@ const (
 	ThemeConfigurationRedirect = "redirect"
 )
 
-// Theme represents a komari theme information
+// Theme represents theme package metadata.
 type Theme struct {
 	Name          any           `json:"name"`          // 主题名称，支持字符串或多语言对象
 	Short         string        `json:"short"`         // 短名称，用作文件夹名
@@ -25,7 +25,25 @@ type Theme struct {
 	Configuration Configuration `json:"configuration"` // 声明配置项
 }
 
-// IsLocalizedText reports whether a manifest text field has a usable value.
+type Configuration struct {
+	Type string `json:"type"` // managed raw redirect
+	Icon string `json:"icon"` // 图标
+	Name any    `json:"name"`
+	Data any    `json:"data"` // 配置数据
+}
+
+type ManagedThemeConfigurationItem struct {
+	Key      string `json:"key"`
+	Name     any    `json:"name"`
+	Required bool   `json:"required"`
+	Type     string `json:"type"` // string number select switch title richtext nodes pingtasks
+	Options  string `json:"options"`
+	Default  any    `json:"default"`
+	Help     any    `json:"help"`
+}
+
+// IsLocalizedText reports whether a manifest text field contains at least one
+// non-empty string in either the legacy scalar or localized-object form.
 func IsLocalizedText(value any) bool {
 	switch text := value.(type) {
 	case string:
@@ -44,23 +62,6 @@ func IsLocalizedText(value any) bool {
 		}
 	}
 	return false
-}
-
-type Configuration struct {
-	Type string `json:"type"` // managed raw redirect
-	Icon string `json:"icon"` // 图标
-	Name any    `json:"name"`
-	Data any    `json:"data"` // 配置数据
-}
-
-type ManagedThemeConfigurationItem struct {
-	Key      string `json:"key"`
-	Name     any    `json:"name"`
-	Required bool   `json:"required"`
-	Type     string `json:"type"` // string number select switch title textbox richtext nodes pingtasks
-	Options  string `json:"options"`
-	Default  any    `json:"default"`
-	Help     any    `json:"help"`
 }
 
 type ThemeConfiguration struct {

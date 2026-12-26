@@ -4,21 +4,41 @@ import (
 	"time"
 )
 
+// BeijingLocation is the calendar used for expiry and auto-renewal.
+// Docker TZ must not change whether 9.2 means 2 September in China.
+var BeijingLocation = time.FixedZone("Asia/Shanghai", 8*60*60)
+
 // SameSystemDate compares calendar dates in the operating system timezone.
-func SameSystemDate(left, right time.Time) bool {
-	left = left.In(time.Local)
-	right = right.In(time.Local)
-	ly, lm, ld := left.Date()
-	ry, rm, rd := right.Date()
-	return ly == ry && lm == rm && ld == rd
+
+// SameBeijingDate compares calendar dates in Asia/Shanghai.
+
+// DayIn returns midnight of loc's calendar day containing value.
+func DayIn(loc *time.Location, value time.Time) time.Time {
+	if loc == nil {
+		loc = BeijingLocation
+	}
+	local := value.In(loc)
+	return time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, loc)
+}
+
+// BeijingDay returns midnight of the Asia/Shanghai calendar day containing value.
+func BeijingDay(value time.Time) time.Time {
+	return DayIn(BeijingLocation, value)
+}
+
+// BeijingDayReached reports whether now is on or after expire's Beijing calendar day.
+func BeijingDayReached(now, expire time.Time) bool {
+	return !BeijingDay(now).Before(BeijingDay(expire))
 }
 
 // FormatSystemDate formats an instant as a system-local calendar date.
-func FormatSystemDate(value time.Time) string {
+
+// FormatBeijingDate formats an instant as an Asia/Shanghai calendar date.
+func FormatBeijingDate(value time.Time) string {
 	if value.IsZero() {
 		return ""
 	}
-	return value.In(time.Local).Format("2006-01-02")
+	return value.In(BeijingLocation).Format("2006-01-02")
 }
 
 // SystemDateDistance returns the number of local calendar boundaries between

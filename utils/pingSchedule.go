@@ -6,16 +6,32 @@ import (
 	"sync"
 	"time"
 
-	"github.com/komari-monitor/komari/database/models"
-	"github.com/komari-monitor/komari/internal/scheduler"
-	v2 "github.com/komari-monitor/komari/protocol/v2"
-	agent_runtime "github.com/komari-monitor/komari/web/agent"
+	"github.com/nuomiiiii/lite/database/models"
+	"github.com/nuomiiiii/lite/pkg/corn"
+	v2 "github.com/nuomiiiii/lite/protocol/v2"
+	agent_runtime "github.com/nuomiiiii/lite/web/agent"
 )
 
 // PingTaskManager 管理定时器和任务
 type PingTaskManager struct {
-	mu    sync.Mutex
+	mu    sync.RWMutex
 	tasks map[int][]models.PingTask
+}
+
+func IsPingTaskAssigned(taskID uint, clientUUID string) bool {
+	if taskID == 0 || clientUUID == "" {
+		return false
+	}
+	manager.mu.RLock()
+	defer manager.mu.RUnlock()
+	for _, tasks := range manager.tasks {
+		for _, task := range tasks {
+			if task.Id == taskID && task.AppliesToClient(clientUUID) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 var manager = &PingTaskManager{
@@ -27,7 +43,7 @@ func (m *PingTaskManager) Reload(pingTasks []models.PingTask) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	scheduler.RemovePrefix("ping:")
+	corn.RemovePrefix("ping:")
 	m.tasks = make(map[int][]models.PingTask)
 
 	// 按Interval分组任务
@@ -44,7 +60,7 @@ func (m *PingTaskManager) Reload(pingTasks []models.PingTask) error {
 		interval := interval
 		tasks := append([]models.PingTask(nil), tasks...)
 		m.tasks[interval] = tasks
-		if err := scheduler.AddContextFunc(fmt.Sprintf("ping:%d", interval), scheduler.Every(time.Duration(interval)*time.Second), false, func(ctx context.Context) {
+		if err := corn.AddContextFunc(fmt.Sprintf("ping:%d", interval), corn.Every(time.Duration(interval)*time.Second), false, func(ctx context.Context) {
 			for _, task := range tasks {
 				go executePingTask(ctx, task)
 			}

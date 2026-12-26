@@ -3,25 +3,27 @@ package cmd
 import (
 	"fmt"
 	"os"
+	"strings"
 
-	"github.com/komari-monitor/komari/cmd/flags"
+	"github.com/nuomiiiii/lite/cmd/flags"
 
 	"github.com/spf13/cobra"
 )
 
-func GetEnv(key, defaultValue string) string {
-	value := os.Getenv(key)
-	if value == "" {
-		return defaultValue
+func GetEnvFirst(defaultValue string, keys ...string) string {
+	for _, key := range keys {
+		if value := strings.TrimSpace(os.Getenv(key)); value != "" {
+			return value
+		}
 	}
-	return value
+	return defaultValue
 }
 
 var RootCmd = &cobra.Command{
-	Use:   "Komari",
-	Short: "Komari is a simple server monitoring tool",
-	Long: `Komari is a simple server monitoring tool. 
-Made by Akizon77 with love.`,
+	Use:   "Lite",
+	Short: "轻量.Lite is a simple server monitoring tool",
+	Long: `轻量.Lite is a simple server monitoring tool. 
+Made by Nomi with love.`,
 	Run: func(cmd *cobra.Command, args []string) {
 		cmd.SetArgs([]string{"server"})
 		cmd.Execute()
@@ -37,5 +39,5 @@ func Execute() {
 
 func init() {
 	RootCmd.PersistentFlags().StringVarP(&flags.DatabaseType, "db-type", "t", "sqlite", "Database type (sqlite)")
-	RootCmd.PersistentFlags().StringVarP(&flags.DatabaseFile, "database", "d", "./data/komari.db", "SQLite database file path")
+	RootCmd.PersistentFlags().StringVarP(&flags.DatabaseFile, "database", "d", "./data/lite.db", "SQLite database file path")
 }
