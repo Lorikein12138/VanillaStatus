@@ -173,7 +173,9 @@ docker compose up -d --pull never vanillastatus
 
 版本号采用 `<Lite 基线>-r<修订号>`。同一基线从 `r1` 开始递增，例如 `2.4.0-r1`、`2.4.0-r2`。更换 Lite 基线后重新从 `r1` 开始。已发布版本以 [GitHub Releases](https://github.com/Lorikein12138/VanillaStatus/releases) 为准。
 
-代码通过 PR 合入 `master`。提交与 PR 标题沿用 `type(scope): 中文说明`，合入前通过 Backend Checks 和 PR Conventions。
+代码通过 PR 合入 `master`。提交与 PR 标题沿用 `type(scope): 中文说明`。
+
+PR 检查沿用 [Lite 官方二进制构建矩阵](https://github.com/nuomiiiii/Lite/blob/01bf90c55d8a53891ae778bdda2205dba880bcf4/.github/workflows/build.yml)，覆盖 Windows 和 Linux 的八个目标。前端只测试和构建一次，后端测试和各目标共用该产物。CI 另外运行安装与升级测试、访客权限相关包的竞态检查，以及 Linux amd64 容器启动检查。二开功能新增或修改时，随同 PR 更新相应回归覆盖。
 
 ## Star History
 
