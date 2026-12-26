@@ -817,6 +817,25 @@ index 909edb3..9b80f8c 100644
    assert.doesNotMatch(websocket, /messageHistory|HISTORY_LIMIT|needReconnect/)
    assert.match(liteApi, /public:getPingMetricStats/)
    assert.match(liteApi, /historyMaxPoints/)
+diff --git a/tests/traffic-reset.test.ts b/tests/traffic-reset.test.ts
+index bd12995..fdf5f26 100644
+--- a/tests/traffic-reset.test.ts
++++ b/tests/traffic-reset.test.ts
+@@ -65,10 +65,12 @@ test("advances default 00:00:00 midnight reset to next cycle immediately on rese
+     ),
+     30,
+   )
+-  assert.equal(daysUntilTrafficReset(18, morningOnResetDay), 30)
++  // The numeric shorthand uses the browser's local calendar.
++  const localMorning = new Date(2026, 10, 18, 2, 56, 54)
++  assert.equal(daysUntilTrafficReset(18, localMorning), 30)
+
+   // Before midnight on the 17th -> 1 day left
+-  const dayBefore = new Date("2026-11-17T23:00:00+08:00")
++  const dayBefore = new Date(2026, 10, 17, 23)
+   assert.equal(daysUntilTrafficReset(18, dayBefore), 1)
+ })
+
 diff --git a/tests/theme-settings.test.ts b/tests/theme-settings.test.ts
 index f86ec97..a4b1962 100644
 --- a/tests/theme-settings.test.ts
