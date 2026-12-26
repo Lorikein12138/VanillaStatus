@@ -130,7 +130,7 @@ jobs:
           docker run --rm vanillastatus-ci /app/Lite version --json | jq -e --arg hash "$(git rev-parse --short=7 HEAD)" '.hash == $hash'
           docker run -d --name lite-ci-smoke -p 127.0.0.1::27777 vanillastatus-ci
           address="$(docker port lite-ci-smoke 27777/tcp)"
-          curl -fsS --max-time 3 --retry 20 --retry-connrefused --retry-delay 1 "http://$address/api/install/status" |
+          curl -fsS --max-time 3 --retry 20 --retry-all-errors --retry-delay 1 "http://$address/api/install/status" |
             jq -e '.status == "success" and .data.state == "ready"'
       - name: Upload binary artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
