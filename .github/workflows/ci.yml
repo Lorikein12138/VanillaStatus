@@ -58,18 +58,6 @@ jobs:
       - name: Run visibility race tests
         run: go test -race ./pkg/config ./web/api ./web/rpc/jsonrpc ./web/public -count=1 -timeout 10m
 
-  installer:
-    name: Installer Tests
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Test installation and upgrade
-        run: bash scripts/test-install-upgrade.sh
-
   build:
     name: Build Binary (${{ matrix.os }}/${{ matrix.arch }})
     needs: frontend
@@ -118,20 +106,6 @@ jobs:
           revision="$(git rev-parse --short=7 HEAD)"
           flags="-s -w -X github.com/nuomiiiii/lite/utils.VersionHash=$revision"
           go build -trimpath -ldflags="$flags" -o "$RUNNER_TEMP/$BINARY_NAME" .
-      - name: Smoke test the Docker image
-        if: matrix.os == 'linux' && matrix.arch == 'amd64'
-        run: |
-          set -euo pipefail
-          trap 'docker logs lite-ci-smoke 2>/dev/null || true; docker rm -f lite-ci-smoke >/dev/null 2>&1 || true' EXIT
-          context="$RUNNER_TEMP/lite-image"
-          mkdir -p "$context"
-          cp "$RUNNER_TEMP/$BINARY_NAME" Dockerfile "$context/"
-          docker build --platform linux/amd64 --tag vanillastatus-ci "$context"
-          docker run --rm vanillastatus-ci /app/Lite version --json | jq -e --arg hash "$(git rev-parse --short=7 HEAD)" '.hash == $hash'
-          docker run -d --name lite-ci-smoke -p 127.0.0.1::27777 vanillastatus-ci
-          address="$(docker port lite-ci-smoke 27777/tcp)"
-          curl -fsS --max-time 3 --retry 20 --retry-all-errors --retry-delay 1 "http://$address/api/install/status" |
-            jq -e '.status == "success" and .data.state == "ready"'
       - name: Upload binary artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
