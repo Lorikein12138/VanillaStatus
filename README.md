@@ -47,7 +47,7 @@ VanillaStatus 基于 [Lite 2.4.0](https://github.com/nuomiiiii/Lite/releases/tag
 ## 快速部署
 
 > [!NOTE]
-> 当前访客可见性功能尚未随正式版本发布。要试用本页功能，请按[开发与构建](#开发与构建)生成项目镜像，使用本地镜像启动。
+> 使用镜像前，请在 [GitHub Releases](https://github.com/Lorikein12138/VanillaStatus/releases) 核对版本。也可按[开发与构建](#开发与构建)生成项目镜像，使用本地镜像启动。
 
 在已安装 Docker 和 Docker Compose 的主机上，将以下内容保存为 `compose.yaml`。
 
