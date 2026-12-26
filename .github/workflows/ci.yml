@@ -13,37 +13,40 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  backend-checks:
-    name: Backend Checks
+  frontend:
+    name: Frontend Checks
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    env:
-      CGO_ENABLED: '1'
+    timeout-minutes: 20
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Set up Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - name: Test and build frontend assets
+        uses: ./.github/actions/build-frontend
         with:
-          node-version: '24'
-          package-manager-cache: false
-      - name: Build Lite system UI
-        env:
-          WEB_TAG: '2.4.0'
-          WEB_REVISION: 7c9e26ac34a4760d41a85e575164440b227abab1
-        run: |
-          ui_dir="$RUNNER_TEMP/Lite-web"
-          git clone --depth 1 --branch "$WEB_TAG" https://github.com/nuomiiiii/Lite-web.git "$ui_dir"
-          test "$(git -C "$ui_dir" rev-parse HEAD)" = "$WEB_REVISION"
-          (
-            cd "$ui_dir"
-            npm ci
-            VITE_SYSTEM_UI_BUILD=1 VITE_BASE_URL=/system-assets/ npm run build
-            grep -Fq '/system-assets/' dist/index.html
-          )
-          cp -R "$ui_dir/dist" web/public/systemUI/
+          artifact-name: lite-frontend
+
+  backend-checks:
+    name: Backend Checks
+    needs: frontend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CGO_ENABLED: '1'
+      GOTOOLCHAIN: local
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore frontend assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: lite-frontend
+          path: ${{ runner.temp }}
+      - name: Unpack frontend assets
+        run: tar -xzf "$RUNNER_TEMP/lite-frontend.tar.gz" -C web/public
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -52,5 +55,61 @@ jobs:
         run: go vet ./...
       - name: Run Go tests
         run: go test ./... -count=1 -timeout 10m
-      - name: Build server
-        run: go build -trimpath -o "$RUNNER_TEMP/Lite" .
+      - name: Run visibility race tests
+        run: go test -race ./pkg/config ./web/api ./web/rpc/jsonrpc ./web/public -count=1 -timeout 10m
+
+  build:
+    name: Build Binary (${{ matrix.os }}/${{ matrix.arch }})
+    needs: frontend
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows, arch: amd64, target: x86_64-windows-gnu, extension: '.exe' }
+          - { os: windows, arch: arm64, target: aarch64-windows-gnu, extension: '.exe' }
+          - { os: windows, arch: '386', target: x86-windows-gnu, extension: '.exe' }
+          - { os: linux, arch: amd64, target: x86_64-linux-musl, extension: '' }
+          - { os: linux, arch: arm64, target: aarch64-linux-musl, extension: '' }
+          - { os: linux, arch: '386', target: x86-linux-musl, extension: '' }
+          - { os: linux, arch: riscv64, target: riscv64-linux-musl, extension: '' }
+          - { os: linux, arch: loong64, target: loongarch64-linux-musl, extension: '' }
+    env:
+      GOTOOLCHAIN: local
+      BINARY_NAME: Lite-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.extension }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Restore frontend assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: lite-frontend
+          path: ${{ runner.temp }}
+      - name: Unpack frontend assets
+        run: tar -xzf "$RUNNER_TEMP/lite-frontend.tar.gz" -C web/public
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Set up Zig
+        uses: ./.github/actions/setup-zig
+      - name: Build binary
+        env:
+          GOOS: ${{ matrix.os }}
+          GOARCH: ${{ matrix.arch }}
+          CGO_ENABLED: '1'
+          CC: zig cc -target ${{ matrix.target }}
+        run: |
+          revision="$(git rev-parse --short=7 HEAD)"
+          flags="-s -w -X github.com/nuomiiiii/lite/utils.VersionHash=$revision"
+          go build -trimpath -ldflags="$flags" -o "$RUNNER_TEMP/$BINARY_NAME" .
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Lite-${{ matrix.os }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/${{ env.BINARY_NAME }}
+          if-no-files-found: error
+          retention-days: 7
