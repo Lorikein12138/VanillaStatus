@@ -1,0 +1,86 @@
+name: Container Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Published version tag, for example 2.4.0-r1.
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: container-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Publish Docker Hub Image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ inputs.version }}
+      IMAGE: lorikein12138/vanillastatus
+      GOTOOLCHAIN: local
+    steps:
+      - name: Checkout released source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-r[1-9][0-9]*$ ]]
+          tag="refs/tags/$VERSION"
+          git merge-base --is-ancestor "$tag" origin/master
+          release="$(gh release view "$VERSION" --json isDraft,isPrerelease --jq '(.isDraft or .isPrerelease) | not')"
+          test "$release" = true
+          git checkout --detach "$tag"
+          grep -Eq "CurrentVersion[[:space:]]*=[[:space:]]*\"${VERSION%-r*}\"" utils/version.go
+      - name: Test and build frontend assets
+        uses: ./.github/actions/build-frontend
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Set up Zig
+        uses: ./.github/actions/setup-zig
+      - name: Build Linux amd64 binary
+        env:
+          CGO_ENABLED: '1'
+          GOOS: linux
+          GOARCH: amd64
+          CC: zig cc -target x86_64-linux-musl
+        run: |
+          set -euo pipefail
+          revision="$(git rev-parse --short=7 HEAD)"
+          flags="-s -w -X github.com/nuomiiiii/lite/utils.CurrentVersion=$VERSION -X github.com/nuomiiiii/lite/utils.VersionHash=$revision"
+          go build -trimpath -ldflags="$flags" -o Lite-linux-amd64 .
+      - name: Build and verify release image
+        run: |
+          set -euo pipefail
+          context="$RUNNER_TEMP/lite-release-image"
+          mkdir -p "$context"
+          cp Dockerfile Lite-linux-amd64 "$context/"
+          docker build --platform linux/amd64 --tag "$IMAGE:$VERSION" "$context"
+          docker run --rm "$IMAGE:$VERSION" /app/Lite version --json |
+            jq -e --arg version "$VERSION" --arg hash "$(git rev-parse --short=7 HEAD)" '.version == $version and .hash == $hash'
+      - name: Publish release image
+        env:
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          trap 'docker logout >/dev/null 2>&1 || true' EXIT
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login --username lorikein12138 --password-stdin
+          docker push "$IMAGE:$VERSION"
+          if [[ "$(gh release view --json tagName --jq .tagName)" == "$VERSION" ]]; then
+            docker image tag "$IMAGE:$VERSION" "$IMAGE:latest"
+            docker push "$IMAGE:latest"
+          fi
+          docker buildx imagetools inspect "$IMAGE:$VERSION"
