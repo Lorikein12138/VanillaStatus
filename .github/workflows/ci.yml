@@ -29,21 +29,8 @@ jobs:
         with:
           node-version: '24'
           package-manager-cache: false
-      - name: Build Lite system UI
-        env:
-          WEB_TAG: '2.4.0'
-          WEB_REVISION: 7c9e26ac34a4760d41a85e575164440b227abab1
-        run: |
-          ui_dir="$RUNNER_TEMP/Lite-web"
-          git clone --depth 1 --branch "$WEB_TAG" https://github.com/nuomiiiii/Lite-web.git "$ui_dir"
-          test "$(git -C "$ui_dir" rev-parse HEAD)" = "$WEB_REVISION"
-          (
-            cd "$ui_dir"
-            npm ci
-            VITE_SYSTEM_UI_BUILD=1 VITE_BASE_URL=/system-assets/ npm run build
-            grep -Fq '/system-assets/' dist/index.html
-          )
-          cp -R "$ui_dir/dist" web/public/systemUI/
+      - name: Test and build Lite Web and Lite Theme
+        run: bash scripts/build-frontend.sh
       - name: Set up Go
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
