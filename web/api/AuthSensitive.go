@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
-	"github.com/komari-monitor/komari/database/accounts"
+	"github.com/nuomiiiii/lite/database/accounts"
+	"github.com/nuomiiiii/lite/web/passkey"
 )
 
 func RequireSensitive2FA() gin.HandlerFunc {
@@ -17,13 +19,14 @@ func RequireSensitive2FA() gin.HandlerFunc {
 			c.Abort()
 			return
 		}
-		// 标记已通过校验，避免 RPC 边界重复校验
+		// 标记本请求已通过敏感操作校验，避免下游（RPC 边界）重复校验。
 		c.Set("sensitive_2fa_verified", true)
 		c.Next()
 	}
 }
 
 // VerifySensitive2FACore 传输无关的 2FA 校验核心。
+// 输入原始值:userUUID、2FA code、是否为 API Key。
 // API Key 豁免;未启用 2FA 的用户放行;其余需要有效 code。
 func VerifySensitive2FACore(userUUID, code string, isAPIKey bool) error {
 	if isAPIKey {
@@ -52,11 +55,28 @@ func VerifySensitive2FACore(userUUID, code string, isAPIKey bool) error {
 	return nil
 }
 
-// VerifySensitive2FA gin 适配层，从 Context 提取参数后委托核心校验。
+// VerifySensitive2FA gin 适配层:从 gin.Context 提取参数后委托核心校验。
+// 已启用 2FA 时，通行密钥断言可以代替动态口令。
 func VerifySensitive2FA(c *gin.Context) error {
 	_, isAPIKey := c.Get("api_key")
 	uuidRaw, _ := c.Get("uuid")
 	uuid, _ := uuidRaw.(string)
+	if ceremonyID, credential, ok := getPasskeyAssertion(c); ok {
+		if isAPIKey {
+			return nil
+		}
+		if uuid == "" {
+			return err2FARequired()
+		}
+		user, err := accounts.GetUserByUUID(uuid)
+		if err != nil {
+			return err
+		}
+		if user.TwoFactor == "" {
+			return nil
+		}
+		return passkey.FinishUserAssertion(c, uuid, ceremonyID, credential)
+	}
 	return VerifySensitive2FACore(uuid, get2FACode(c), isAPIKey)
 }
 
@@ -72,19 +92,7 @@ func get2FACode(c *gin.Context) string {
 	if code := c.GetHeader("X-Two-Factor-Code"); code != "" {
 		return code
 	}
-	for _, key := range []string{"2fa_code", "two_factor_code", "otp"} {
-		if code := c.Query(key); code != "" {
-			return code
-		}
-	}
-	if c.Request.Body == nil || c.Request.Method == http.MethodGet {
-		return ""
-	}
-	bodyBytes, err := io.ReadAll(c.Request.Body)
-	if err != nil {
-		return ""
-	}
-	c.Request.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+	bodyBytes := peekRequestBody(c)
 	if len(bodyBytes) == 0 {
 		return ""
 	}
@@ -98,6 +106,44 @@ func get2FACode(c *gin.Context) string {
 		}
 	}
 	return ""
+}
+
+func getPasskeyAssertion(c *gin.Context) (string, json.RawMessage, bool) {
+	ceremonyID, credential := passkeyAssertionFromBody(peekRequestBody(c))
+	if ceremonyID == "" && len(credential) == 0 {
+		return "", nil, false
+	}
+	return ceremonyID, credential, true
+}
+
+func peekRequestBody(c *gin.Context) []byte {
+	if c == nil || c.Request == nil || c.Request.Body == nil || c.Request.Method == http.MethodGet {
+		return nil
+	}
+	bodyBytes, err := io.ReadAll(c.Request.Body)
+	if err != nil {
+		return nil
+	}
+	c.Request.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+	return bodyBytes
+}
+
+func passkeyAssertionFromBody(bodyBytes []byte) (string, json.RawMessage) {
+	if len(bytes.TrimSpace(bodyBytes)) == 0 {
+		return "", nil
+	}
+	var body struct {
+		CeremonyID string          `json:"ceremony_id"`
+		Credential json.RawMessage `json:"credential"`
+	}
+	if err := json.Unmarshal(bodyBytes, &body); err != nil {
+		return "", nil
+	}
+	credential := bytes.TrimSpace(body.Credential)
+	if len(credential) == 0 || bytes.Equal(credential, []byte("null")) {
+		credential = nil
+	}
+	return strings.TrimSpace(body.CeremonyID), credential
 }
 
 func err2FARequired() error {

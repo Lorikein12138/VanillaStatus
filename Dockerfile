@@ -1,47 +1,22 @@
-ARG VERSION=1.6.2-r2
-ARG REVISION=unknown
+FROM alpine:3.21
 
-FROM node:24-bookworm-slim@sha256:f3690d9da7fcdea20facb2f14f08cbd0f6e442164d8b4bae44f11e850597b48f AS frontend-tools
-
-WORKDIR /src
-ENV NEXT_TELEMETRY_DISABLED=1
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates git zstd \
-    && rm -rf /var/lib/apt/lists/*
-
-FROM frontend-tools AS default-theme
-COPY scripts/build-default-theme.sh ./scripts/
-COPY frontend/default-theme.patch ./frontend/
-RUN bash scripts/build-default-theme.sh
-
-FROM golang:1.25-bookworm@sha256:3b4a11519ad929d1e1d261a12cff056f0c85b735253d7d861346b9c6f8b36437 AS server
-
-WORKDIR /src
-ENV CGO_ENABLED=1
-COPY go.mod go.sum ./
-RUN go mod download
-COPY . .
-COPY --from=default-theme /src/web/public/defaultTheme/ ./web/public/defaultTheme/
-ARG VERSION
-ARG REVISION
-RUN go build -trimpath -ldflags="-s -w -X github.com/komari-monitor/komari/utils.CurrentVersion=${VERSION} -X github.com/komari-monitor/komari/utils.VersionHash=${REVISION}" -o /out/komari .
-
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
-
-ARG VERSION
-ARG REVISION
-LABEL org.opencontainers.image.title="VanillaStatus" \
-      org.opencontainers.image.source="https://github.com/Lorikein12138/VanillaStatus" \
-      org.opencontainers.image.version="${VERSION}" \
-      org.opencontainers.image.revision="${REVISION}"
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl tzdata \
-    && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
-COPY --from=server /out/komari /app/komari
-COPY LICENSE NOTICE /usr/share/doc/vanillastatus/
-ENV GIN_MODE=release \
-    KOMARI_LISTEN=0.0.0.0:25774 \
-    GODEBUG=disablethp=1
-EXPOSE 25774
-CMD ["/app/komari", "server"]
+
+# Docker buildx 会在构建时自动填充这些变量
+ARG TARGETOS
+ARG TARGETARCH
+
+RUN apk add --no-cache ca-certificates tzdata
+
+COPY --chmod=755 Lite-${TARGETOS}-${TARGETARCH} /app/Lite
+# 保留旧容器启动命令 /app/komari，方便直接换镜像。
+RUN ln -s Lite /app/komari
+
+ENV GIN_MODE=release
+ENV LITE_DEPLOYMENT=docker
+ENV TZ=Asia/Shanghai
+ENV GODEBUG=disablethp=1
+
+EXPOSE 27777 36888
+
+CMD ["/app/Lite", "server"]

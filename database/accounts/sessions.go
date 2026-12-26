@@ -6,30 +6,35 @@ import (
 	"net"
 	"time"
 
-	"github.com/komari-monitor/komari/database/dbcore"
-	"github.com/komari-monitor/komari/database/models"
-	messageevent "github.com/komari-monitor/komari/database/models/messageEvent"
-	"github.com/komari-monitor/komari/internal/config"
-	"github.com/komari-monitor/komari/utils"
-	"github.com/komari-monitor/komari/utils/geoip"
-	"github.com/komari-monitor/komari/utils/messageSender"
+	"github.com/nuomiiiii/lite/database/dbcore"
+	"github.com/nuomiiiii/lite/database/models"
+	messageevent "github.com/nuomiiiii/lite/database/models/messageEvent"
+	"github.com/nuomiiiii/lite/pkg/config"
+	"github.com/nuomiiiii/lite/utils"
+	"github.com/nuomiiiii/lite/utils/geoip"
+	"github.com/nuomiiiii/lite/utils/messageSender"
 )
 
-// GetAllSessions 获取所有会话
-func GetAllSessions() ([]models.Session, error) {
+func GetAllSessions() (sessions []models.Session, err error) {
 	db := dbcore.GetDBInstance()
-	var sessions []models.Session
-	return sessions, db.Find(&sessions).Error
+	err = db.Find(&sessions).Error
+	if err != nil {
+		return nil, err
+	}
+	return sessions, nil
 }
 
-// CreateSession 创建新会话
 func CreateSession(uuid string, expires int, userAgent, ip, login_method string) (string, error) {
 	db := dbcore.GetDBInstance()
 	session := utils.GenerateRandomString(32)
+	hashed, err := hashSessionToken(session)
+	if err != nil {
+		return "", err
+	}
 
 	sessionRecord := models.Session{
 		UUID:         uuid,
-		Session:      session,
+		Session:      hashed,
 		Expires:      time.Now().UTC().Add(time.Duration(expires) * time.Second),
 		UserAgent:    userAgent,
 		Ip:           ip,
@@ -45,7 +50,8 @@ func CreateSession(uuid string, expires int, userAgent, ip, login_method string)
 			if ipinfo != nil && ipinfo.Name != "" {
 				loc = ipinfo.Name
 			}
-			_ = messageSender.SendNotification(models.EventMessage{
+			messageSender.SendEvent(models.EventMessage{
+				Kind:    messageSender.KindLogin,
 				Event:   messageevent.Login,
 				Time:    time.Now().UTC(),
 				Message: fmt.Sprintf("%s: %s (%s)\n%s", login_method, ip, loc, userAgent),
@@ -54,55 +60,114 @@ func CreateSession(uuid string, expires int, userAgent, ip, login_method string)
 		}
 	}()
 
-	return session, db.Create(&sessionRecord).Error
-}
-
-// GetSession 根据会话 ID 获取 UUID
-func GetSession(session string) (string, error) {
-	db := dbcore.GetDBInstance()
-	var sessionRecord models.Session
-	if err := db.Where("session = ?", session).First(&sessionRecord).Error; err != nil {
+	if err := db.Create(&sessionRecord).Error; err != nil {
 		return "", err
 	}
+	return session, nil
+}
 
-	if time.Now().UTC().After(sessionRecord.Expires) {
-		// 会话已过期，删除它
+func lookupSession(plain string) (models.Session, error) {
+	writeDB := dbcore.GetDBInstance()
+	now := time.Now().UTC()
+	cacheKey := SessionLookupKey(plain)
+	if cached, ok := authCache.getSession(writeDB, cacheKey, now); ok {
+		return cached, nil
+	}
+	gen := authCache.generation(writeDB)
+	db := dbcore.GetReadDBInstance()
+	var sessionRecord models.Session
+	if hashed, err := hashSessionToken(plain); err == nil {
+		if err := db.Where("session = ?", hashed).First(&sessionRecord).Error; err == nil {
+			authCache.setSession(writeDB, gen, cacheKey, sessionRecord, now)
+			return sessionRecord, nil
+		}
+	}
+	// Hashed database values must not work as cookies. Only leftover
+	// pre-migration plaintext tokens may be looked up directly.
+	if looksHashedSession(plain) {
+		return models.Session{}, errors.New("session not found")
+	}
+	if err := db.Where("session = ?", plain).First(&sessionRecord).Error; err != nil {
+		return models.Session{}, err
+	}
+	authCache.setSession(writeDB, gen, cacheKey, sessionRecord, now)
+	return sessionRecord, nil
+}
+
+func SessionStillValid(userUUID, loginSession string) bool {
+	if userUUID == "" || loginSession == "" {
+		return false
+	}
+	key := SessionLookupKey(loginSession)
+	var record models.Session
+	err := dbcore.GetReadDBInstance().
+		Model(&models.Session{}).
+		Joins("INNER JOIN users ON users.uuid = sessions.uuid").
+		Where("sessions.session = ? AND sessions.uuid = ?", key, userUUID).
+		Limit(1).
+		Take(&record).Error
+	if err != nil {
+		return false
+	}
+	return !sessionInactive(record, time.Now().UTC(), SessionTTL())
+}
+
+func GetSession(session string) (uuid string, err error) {
+	sessionRecord, err := lookupSession(session)
+	if err != nil {
+		return "", err
+	}
+	if sessionInactive(sessionRecord, time.Now().UTC(), SessionTTL()) {
 		_ = DeleteSession(session)
 		return "", errors.New("session expired")
 	}
-
 	return sessionRecord.UUID, nil
 }
 
 func GetUserBySession(session string) (models.User, error) {
-	var sessionRecord models.Session
-	if err := dbcore.GetDBInstance().Where("session = ?", session).First(&sessionRecord).Error; err != nil {
+	uuid, err := GetSession(session)
+	if err != nil {
 		return models.User{}, err
 	}
-	return GetUserByUUID(sessionRecord.UUID)
+	return GetUserByUUID(uuid)
 }
 
-// DeleteSession 删除指定会话
-func DeleteSession(session string) error {
+func DeleteSession(session string) (err error) {
 	db := dbcore.GetDBInstance()
-	return db.Where("session = ?", session).Delete(&models.Session{}).Error
+	hashed, hashErr := hashSessionToken(session)
+	query := db.Where("session = ?", session)
+	if hashErr == nil && hashed != session {
+		query = db.Where("session = ? OR session = ?", hashed, session)
+	}
+	result := query.Delete(&models.Session{})
+	invalidateSessionCache(session)
+	if result.Error != nil {
+		return result.Error
+	}
+	return nil
 }
 
 func DeleteAllSessions() error {
-	db := dbcore.GetDBInstance()
-	return db.Where("1 = 1").Delete(&models.Session{}).Error
-}
-
-func UpdateLatest(session, useragent, ip string) error {
-	db := dbcore.GetDBInstance()
-	return db.Model(&models.Session{}).Where("session = ?", session).Updates(map[string]interface{}{
-		"latest_online":     time.Now().UTC(),
-		"latest_user_agent": useragent,
-		"latest_ip":         ip,
-	}).Error
+	return InvalidateAllSessions()
 }
 
 func RemoveExpiredSessions() error {
 	db := dbcore.GetDBInstance()
-	return db.Where("expires < ?", time.Now().UTC()).Delete(&models.Session{}).Error
+	result := db.Where("expires < ?", time.Now().UTC()).Delete(&models.Session{})
+	invalidateAllSessionCache()
+	if result.Error != nil {
+		return result.Error
+	}
+	return nil
+}
+
+func SessionLookupKey(value string) string {
+	if looksHashedSession(value) {
+		return value
+	}
+	hashed, err := hashSessionToken(value)
+	if err != nil {
+		return value
+	}
+	return hashed
 }

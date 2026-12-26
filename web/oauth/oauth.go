@@ -3,13 +3,14 @@ package oauth
 import (
 	"encoding/json"
 	"fmt"
-	logger "github.com/komari-monitor/komari/utils/log"
 	"sync"
 
-	"github.com/komari-monitor/komari/database"
-	"github.com/komari-monitor/komari/database/models"
-	"github.com/komari-monitor/komari/internal/config"
-	"github.com/komari-monitor/komari/web/oauth/factory"
+	logger "github.com/nuomiiiii/lite/utils/log"
+
+	"github.com/nuomiiiii/lite/database"
+	"github.com/nuomiiiii/lite/database/models"
+	"github.com/nuomiiiii/lite/pkg/config"
+	"github.com/nuomiiiii/lite/web/oauth/factory"
 )
 
 var (
@@ -54,7 +55,8 @@ func LoadProvider(name string, configJson string) error {
 	if err := json.Unmarshal([]byte(configJson), currentProvider.GetConfiguration()); err != nil {
 		return fmt.Errorf("failed to unmarshal config for provider %s: %w", name, err)
 	}
-	if err := currentProvider.Init(); err != nil {
+	err := currentProvider.Init()
+	if err != nil {
 		return fmt.Errorf("failed to initialize provider %s: %w", name, err)
 	}
 	return nil
@@ -95,7 +97,8 @@ func Initialize() error {
 		LoadProvider("github", "{}")
 		return nil
 	}
-	if err := LoadProvider(provider.Name, provider.Addition); err != nil {
+	err = LoadProvider(provider.Name, provider.Addition)
+	if err != nil {
 		logger.Errorf("oauth", "Failed to load OIDC provider %s: %v", provider.Name, err)
 		return err
 	}

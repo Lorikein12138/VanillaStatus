@@ -1,9 +1,9 @@
 package factory
 
 import (
-	logger "github.com/komari-monitor/komari/utils/log"
+	logger "github.com/nuomiiiii/lite/utils/log"
 
-	"github.com/komari-monitor/komari/utils/item"
+	"github.com/nuomiiiii/lite/utils/item"
 )
 
 var (
@@ -40,12 +40,4 @@ func GetAllOidcProviders() map[string]IOidcProvider {
 func GetConstructor(name string) (OidcConstructor, bool) {
 	constructor, exists := providerConstructor[name]
 	return constructor, exists
-}
-
-func Initialize() {
-	for _, provider := range providers {
-		if err := provider.Init(); err != nil {
-			logger.Errorf("oauth", "Failed to initialize OIDC provider %s: %v", provider.GetName(), err)
-		}
-	}
 }

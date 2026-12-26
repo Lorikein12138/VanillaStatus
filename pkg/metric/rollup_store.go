@@ -1,479 +1,1231 @@
 package metric
 
 import (
-	"cmp"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
-	"slices"
+	"log"
+	"math"
+	"sort"
+	"strings"
 	"time"
 )
 
-// rollupKey identifies a materialized bucket. The tags and labels themselves
-// are interned in separate dictionaries; the hashes only keep hot maps small.
-type rollupKey struct {
-	entityID   string
-	tagsHash   string
-	labelsHash string
-	bucket     int64 // Unix milliseconds
-}
-
-type storedRollup struct {
-	entityID   string
-	bucket     int64 // Unix milliseconds
-	bucketData *rollupBucket
-}
-
-// Compact seals closed minute buckets, materializes due in-memory parents, and
-// enforces retention for explicit callers. The server's frequent compact task
-// uses Flush and FlushCoarse only; retention runs on its own hourly schedule.
+// Compact runs the store's RollupPolicy over every metric: it advances the
+// rollup tiers to `now` and enforces every retention window (raw points and each
+// tier). With finite raw retention, only newly eligible and late raw points are
+// propagated. It is safe to call repeatedly and is idempotent for unchanged
+// windows.
+//
+// Returns the number of rollup buckets written across all tiers and metrics.
+//
+// Compact 会对所有指标执行 Store 的 RollupPolicy：它会把 rollup 层推进到
+// `now`，并执行每个保留窗口（原始点和各层级）。原始点保留期有限时，只会级联
+// 本轮新到期及迟到的原始点。它可以重复安全调用，未变化窗口保持幂等。
+//
+// 返回所有指标、所有层级中写入的 rollup 桶数量。
 func (s *Store) Compact(ctx context.Context, now time.Time) (int, error) {
 	if err := s.ensureOpen(); err != nil {
 		return 0, err
 	}
-	written, err := s.Flush(ctx, now)
+	s.invalidateDefinitionsCache()
+	defs, err := s.ListMetrics(ctx)
 	if err != nil {
 		return 0, err
 	}
-	coarse, err := s.FlushCoarse(ctx, now)
-	if err != nil {
-		return written, err
+	total := 0
+	for _, def := range defs {
+		if s.sqlitePingMerged && def.Name == sqliteVirtualPingLossMetric {
+			continue
+		}
+		n, err := s.CompactMetric(ctx, def.Name, now)
+		if err != nil {
+			return total, fmt.Errorf("compact metric %q: %w", def.Name, err)
+		}
+		total += n
 	}
-	written += coarse
-	if _, err := s.CleanupExpired(ctx, now); err != nil {
-		return written, err
-	}
-	return written, nil
+	return total, nil
 }
 
-// Flush seals closed in-memory minute buckets and trims the exact raw window,
-// without running persisted retention or materializing coarse parents.
-// It is used by the scheduled compactor so a series that stops reporting is
-// still persisted even when no later report arrives to close its last minute.
-func (s *Store) Flush(ctx context.Context, now time.Time) (int, error) {
-	if err := s.ensureOpen(); err != nil {
-		return 0, err
-	}
-	s.retentionMu.RLock()
-	defer s.retentionMu.RUnlock()
-	if err := s.ensureOpen(); err != nil {
-		return 0, err
-	}
-	s.ingestMu.Lock()
-	defer s.ingestMu.Unlock()
-	now = now.UTC()
-	s.trimRawWindow(now)
-	written, err := s.flushClosedHotRollups(ctx, now)
-	if err != nil {
-		return 0, err
-	}
-	return written, nil
-}
-
+// CompactMetric compacts a single metric. With finite raw retention it consumes
+// newly eligible raw points as a delta and propagates that delta through every
+// tier. When raw is retained forever it falls back to rebuilding tiers. It then
+// deletes data that has aged out of each retention window.
+//
+// The entire compaction is performed within a SERIALIZABLE transaction to
+// guarantee that the raw scan and the raw deletion observe the same snapshot.
+// Without this, the default isolation level on PostgreSQL/MySQL lets a point
+// inserted between the scan and the delete be deleted by the cutoff DELETE
+// without ever being folded into a rollup: the scan never saw it (it ran on an
+// earlier read), yet the DELETE (a fresh read) does. SERIALIZABLE makes the
+// scan acquire predicate/range protection so a concurrent write that would
+// otherwise slip into that gap either is excluded from the delete or forces a
+// serialization failure that we retry on a fresh snapshot. SQLite serializes
+// writes on a single connection, so its default isolation already provides this
+// guarantee and needs no escalation.
+//
+// Rollups are keyed by tag set as well as entity, so each distinct tag
+// combination (e.g. a GPU device_index) is summarized into its own series and
+// can be queried independently after the raw points are gone.
+//
+// CompactMetric 会压缩单个指标。原始点保留期有限时，它把本轮新到期的原始点
+// 作为增量逐层传播；原始点永久保留时则回退到全量重建。最后删除各保留窗口中
+// 已过期的数据。
+//
+// 整个 compaction 在一个 SERIALIZABLE 事务内执行，以保证 raw 扫描和 raw 删除
+// 看到同一个快照。否则在 PostgreSQL/MySQL 的默认隔离级别下，扫描之后、删除
+// 之前写入的旧时间点仍可能被 cutoff 删除却没有进入 rollup：扫描（较早的读）
+// 没看到它，而删除（一次新的读）看到了。SERIALIZABLE 让扫描获得谓词/范围
+// 保护，使这种并发写要么被删除排除在外，要么触发可重试的序列化失败，由我们
+// 在新快照上重试。SQLite 在单连接上串行化写入，其默认隔离已提供该保证，
+// 无需提升隔离级别。
 func (s *Store) CompactMetric(ctx context.Context, metricName string, now time.Time) (int, error) {
 	if err := s.ensureOpen(); err != nil {
 		return 0, err
 	}
 	s.retentionMu.RLock()
 	defer s.retentionMu.RUnlock()
-	if err := s.ensureOpen(); err != nil {
+	if s.sqlitePingMerged && metricName == sqliteVirtualPingLossMetric {
+		metricName = sqliteMergedPingLatencyMetric
+	}
+	s.invalidateDefinitionsCache()
+	policy := s.cfg.RollupPolicy
+	def, err := s.GetMetric(ctx, metricName)
+	if errors.Is(err, ErrNotFound) {
+		return 0, nil
+	}
+	if err != nil {
 		return 0, err
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	if def.RetentionDays == 0 {
+		_, err := s.DeleteSeries(ctx, Query{MetricName: metricName})
+		return 0, err
+	}
+	if !policy.Enabled() {
+		return 0, nil
+	}
+	effectivePolicy := policy.withMetricRetention(time.Duration(def.RetentionDays) * 24 * time.Hour)
+	obsoleteIntervals := rollupIntervalsOutsidePolicy(policy.Tiers, effectivePolicy.Tiers)
+	policy = effectivePolicy
+	now = now.UTC()
+	if policy.RawRetention > 0 {
+		return s.compactMetricIncrementalInChunks(ctx, metricName, now, policy, obsoleteIntervals)
+	}
+
+	// Retry the whole compaction on a transient serialization/deadlock failure.
+	// Under SERIALIZABLE, a concurrent writer touching the same raw range can
+	// abort our transaction; re-running on a fresh snapshot is the correct and
+	// expected recovery, and Compact is idempotent so a retry is safe.
+	const maxAttempts = 5
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		written, err := s.compactMetricOnce(ctx, metricName, now, policy, obsoleteIntervals)
+		if err == nil {
+			if err := s.incrementalSQLiteVacuum(ctx, 256); err != nil {
+				log.Printf("metric: incremental SQLite vacuum skipped: %v", err)
+			}
+			return written, nil
+		}
+		if !isRetryableSerializationError(err) {
+			return written, err
+		}
+		lastErr = err
+	}
+	return 0, fmt.Errorf("compact metric %q: exhausted retries after serialization failures: %w", metricName, lastErr)
+}
+
+// Bound each SQLite write transaction to a small time slice so live report
+// writes can acquire the writer between backlog chunks. The rollup merge path
+// consumes every raw sample exactly once, including when a one-hour bucket is
+// assembled from several committed chunks.
+const (
+	metricCompactionChunkWindow   = 5 * time.Minute
+	metricCompactionSeriesBatch   = 64
+	metricCompactionChunksPerStep = 16
+	metricCompactionVacuumEvery   = 16
+	metricCompactionWriterYield   = time.Millisecond
+)
+
+// compactMetricIncrementalInChunks commits old upgrade data in bounded ranges.
+// A timeout only rolls back the active range; earlier ranges and their persisted
+// watermarks remain available for the next scheduled compaction attempt.
+func (s *Store) compactMetricIncrementalInChunks(ctx context.Context, metricName string, now time.Time, policy RollupPolicy, obsoleteIntervals []time.Duration) (int, error) {
+	pending, err := s.incrementalCompactionPending(ctx, metricName, now, policy, obsoleteIntervals)
+	if err != nil {
+		return 0, err
+	}
+	if !pending {
+		return 0, nil
+	}
+
+	total := 0
+	chunksSinceVacuum := 0
+	for {
+		written, completed, err := s.compactMetricIncrementalChunk(ctx, metricName, now, policy, obsoleteIntervals)
+		if err != nil {
+			return total, err
+		}
+		total += written
+		chunksSinceVacuum++
+		stepLimitReached := s.sqliteStorageV4 && chunksSinceVacuum >= metricCompactionChunksPerStep
+		if (completed || stepLimitReached) && s.sqliteStorageV4 {
+			if err := s.sealSQLiteV4MetricInBatches(ctx, metricName, now.Add(-sqliteV4HotWindow).UnixNano()); err != nil {
+				return total, err
+			}
+		}
+		if completed || chunksSinceVacuum >= metricCompactionVacuumEvery {
+			if err := s.incrementalSQLiteVacuum(ctx, 256); err != nil {
+				log.Printf("metric: incremental SQLite vacuum skipped: %v", err)
+			}
+			chunksSinceVacuum = 0
+		}
+		if completed || stepLimitReached {
+			return total, nil
+		}
+		if err := yieldCompactionWriter(ctx); err != nil {
+			return total, err
+		}
+	}
+}
+
+func yieldCompactionWriter(ctx context.Context) error {
+	timer := time.NewTimer(metricCompactionWriterYield)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func (s *Store) compactMetricIncrementalChunk(ctx context.Context, metricName string, now time.Time, policy RollupPolicy, obsoleteIntervals []time.Duration) (int, bool, error) {
+	const maxAttempts = 5
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		written, completed, err := s.compactMetricIncrementalChunkOnce(ctx, metricName, now, policy, obsoleteIntervals)
+		if err == nil {
+			return written, completed, nil
+		}
+		if !isRetryableSerializationError(err) {
+			return 0, false, err
+		}
+		lastErr = err
+	}
+	return 0, false, fmt.Errorf("compact metric %q chunk: exhausted retries after serialization failures: %w", metricName, lastErr)
+}
+
+func (s *Store) compactMetricIncrementalChunkOnce(ctx context.Context, metricName string, now time.Time, policy RollupPolicy, obsoleteIntervals []time.Duration) (int, bool, error) {
+	tx, err := s.db.BeginTx(ctx, s.dialect.compactTxOptions())
+	if err != nil {
+		return 0, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rawCutoff := policy.rawCutoff(now)
+	chunkStart, found, err := s.oldestRawTimestampBeforeTx(ctx, tx, metricName, rawCutoff)
+	if err != nil {
+		return 0, false, err
+	}
+	chunkEnd := rawCutoff
+	completed := true
+	written := 0
+	if found {
+		windowNano := metricCompactionChunkWindow.Nanoseconds()
+		candidate, addErr := checkedAddInt64(floorDivNano(chunkStart.UnixNano(), windowNano), windowNano)
+		if addErr != nil {
+			return 0, false, addErr
+		}
+		if candidate < rawCutoff.UnixNano() {
+			chunkEnd = time.Unix(0, candidate).UTC()
+			completed = false
+		}
+		written, err = s.compactMetricIncrementalRangeWithinTx(ctx, metricName, chunkStart, chunkEnd, policy, tx)
+		if err != nil {
+			return 0, false, err
+		}
+		if s.sqliteStorageV4 {
+			err = s.deleteSQLiteV4PointsBeforeCompactionTx(ctx, tx, metricName, chunkEnd.UnixNano())
+		} else {
+			_, err = s.DeleteBeforeTx(ctx, metricName, chunkEnd, tx)
+		}
+		if err != nil {
+			return 0, false, err
+		}
+	}
+
+	if completed {
+		if err := s.deleteRollupsForIntervalsTx(ctx, metricName, obsoleteRollupIntervals(metricName, obsoleteIntervals), tx); err != nil {
+			return 0, false, err
+		}
+		n, err := s.handoffExpiredRollupTiersTx(ctx, metricName, now, policy, tx)
+		if err != nil {
+			return 0, false, err
+		}
+		written += n
+		if err := s.expireDirectPingHourBucketsTx(ctx, metricName, now, policy, tx); err != nil {
+			return 0, false, err
+		}
+	}
+	if err := s.persistCompactionWatermarkTx(ctx, metricName, chunkEnd, tx); err != nil {
+		return 0, false, err
+	}
+	if completed {
+		if err := s.pruneUnusedSQLiteSeries(ctx, tx); err != nil {
+			return 0, false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, false, err
+	}
+	return written, completed, nil
+}
+
+// sealSQLiteV4MetricInBatches drains existing hot point and rollup backlogs in
+// bounded transactions. Each committed batch is independently durable, while
+// a failed batch leaves its hot rows intact for the next compaction cycle.
+func (s *Store) sealSQLiteV4MetricInBatches(ctx context.Context, metricName string, beforeNano int64) error {
+	pointSeries, err := s.sqliteV4PointSeriesIDsBefore(ctx, s.db, metricName, beforeNano)
+	if err != nil {
+		return err
+	}
+	for start := 0; start < len(pointSeries); start += metricCompactionSeriesBatch {
+		end := start + metricCompactionSeriesBatch
+		if end > len(pointSeries) {
+			end = len(pointSeries)
+		}
+		tx, err := s.db.BeginTx(ctx, s.dialect.compactTxOptions())
+		if err != nil {
+			return err
+		}
+		if _, err := s.sealSQLiteV4PointSeriesTx(ctx, tx, pointSeries[start:end], beforeNano, 0, 0); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		if end < len(pointSeries) {
+			if err := yieldCompactionWriter(ctx); err != nil {
+				return err
+			}
+		}
+	}
+
+	rollupSeries, err := s.sqliteV4MatchingSeries(ctx, s.db, metricName, "", nil)
+	if err != nil {
+		return err
+	}
+	for start := 0; start < len(rollupSeries); start += metricCompactionSeriesBatch {
+		end := start + metricCompactionSeriesBatch
+		if end > len(rollupSeries) {
+			end = len(rollupSeries)
+		}
+		tx, err := s.db.BeginTx(ctx, s.dialect.compactTxOptions())
+		if err != nil {
+			return err
+		}
+		if err := s.sealSQLiteV4RollupSeriesTx(ctx, tx, rollupSeries[start:end], beforeNano); err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		if end < len(rollupSeries) {
+			if err := yieldCompactionWriter(ctx); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Store) oldestRawTimestampBeforeTx(ctx context.Context, tx *sql.Tx, metricName string, before time.Time) (time.Time, bool, error) {
+	beforeNano := before.UTC().UnixNano()
+	if s.sqliteStorageV4 {
+		var blockMin, hotMin sql.NullInt64
+		if err := tx.QueryRowContext(ctx, fmt.Sprintf(
+			"SELECT MIN(b.start_nano) FROM %s b JOIN %s s ON s.id = b.series_id WHERE s.metric_name = ? AND b.start_nano < ?",
+			s.tables.pointBlocks, s.tables.series,
+		), metricName, beforeNano).Scan(&blockMin); err != nil {
+			return time.Time{}, false, err
+		}
+		if err := tx.QueryRowContext(ctx, fmt.Sprintf(
+			"SELECT MIN(v.ts_nano) FROM %s v JOIN %s s ON s.id = v.series_id WHERE s.metric_name = ? AND v.ts_nano < ?",
+			s.tables.pointValues, s.tables.series,
+		), metricName, beforeNano).Scan(&hotMin); err != nil {
+			return time.Time{}, false, err
+		}
+		minimum := int64(0)
+		found := false
+		for _, candidate := range []sql.NullInt64{blockMin, hotMin} {
+			if candidate.Valid && (!found || candidate.Int64 < minimum) {
+				minimum = candidate.Int64
+				found = true
+			}
+		}
+		if !found {
+			return time.Time{}, false, nil
+		}
+		return time.Unix(0, minimum).UTC(), true, nil
+	}
+	var minimum sql.NullInt64
+	err := tx.QueryRowContext(ctx, fmt.Sprintf(
+		"SELECT MIN(ts_nano) FROM %s WHERE metric_name = %s AND ts_nano < %s",
+		s.tables.points, s.dialect.placeholder(1), s.dialect.placeholder(2),
+	), metricName, beforeNano).Scan(&minimum)
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	if !minimum.Valid {
+		return time.Time{}, false, nil
+	}
+	return time.Unix(0, minimum.Int64).UTC(), true, nil
+}
+
+// compactMetricOnce runs a single compaction attempt inside one transaction.
+//
+// compactMetricOnce 在单个事务内执行一次 compaction 尝试。
+func (s *Store) compactMetricOnce(ctx context.Context, metricName string, now time.Time, policy RollupPolicy, obsoleteIntervals []time.Duration) (int, error) {
+	// Use a transaction to ensure consistency between raw scan, rollup write, and
+	// raw deletion. The isolation level is backend-specific (SERIALIZABLE on
+	// PostgreSQL/MySQL, default on SQLite) so late-arriving points cannot be
+	// deleted without first being rolled up.
+	tx, err := s.db.BeginTx(ctx, s.dialect.compactTxOptions())
 	if err != nil {
 		return 0, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if err := s.enforceMetricRetentionTx(ctx, metricName, now.UTC(), tx); err != nil {
+	if s.sqliteStorageV4 {
+		sealBefore := now.Add(-sqliteV4HotWindow).UnixNano()
+		if _, err := s.sealSQLiteV4PointsTx(ctx, tx, metricName, sealBefore, 0, 0); err != nil {
+			return 0, err
+		}
+	}
+
+	if err := s.deleteRollupsForIntervalsTx(ctx, metricName, obsoleteRollupIntervals(metricName, obsoleteIntervals), tx); err != nil {
 		return 0, err
 	}
-	return 0, tx.Commit()
+	written, err := s.compactMetricWithinTx(ctx, metricName, now, policy, tx)
+	if err != nil {
+		return written, err
+	}
+	if err := s.persistCompactionWatermarkTx(ctx, metricName, policy.rawCutoff(now), tx); err != nil {
+		return written, err
+	}
+	if s.sqliteStorageV4 {
+		if err := s.sealSQLiteV4RollupHotTx(ctx, tx, metricName, now.Add(-sqliteV4HotWindow).UnixNano()); err != nil {
+			return written, err
+		}
+	}
+	if err := s.pruneUnusedSQLiteSeries(ctx, tx); err != nil {
+		return written, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return written, err
+	}
+	return written, nil
 }
 
-// writeTierCascadeTx persists the durable minute tier. Coarser parents are
-// accumulated in memory and materialized only after their late-arrival grace.
-func (s *Store) writeTierCascadeTx(ctx context.Context, metricName string, policy RollupPolicy, minute map[rollupKey]*rollupBucket, tx *sql.Tx) (int, error) {
-	if len(policy.Tiers) == 0 {
+func rollupIntervalsOutsidePolicy(configured, effective []RollupTier) []time.Duration {
+	active := make(map[time.Duration]struct{}, len(effective))
+	for _, tier := range effective {
+		active[tier.Interval] = struct{}{}
+	}
+	obsolete := make([]time.Duration, 0, len(configured))
+	for _, tier := range configured {
+		if _, ok := active[tier.Interval]; !ok {
+			obsolete = append(obsolete, tier.Interval)
+		}
+	}
+	return obsolete
+}
+
+// isRetryableSerializationError reports whether err is a transient
+// serialization failure or deadlock that should be retried on a fresh
+// transaction. It matches on portable SQLSTATE codes and driver error text so
+// the package stays free of driver-specific error type imports:
+//
+//   - PostgreSQL: 40001 serialization_failure, 40P01 deadlock_detected.
+//   - MySQL: 1213 deadlock, 1205 lock wait timeout.
+//   - SQLite: SQLITE_BUSY / database is locked (only relevant with >1 conn).
+//
+// isRetryableSerializationError 判断 err 是否为应在新事务上重试的瞬时序列化
+// 失败或死锁。它通过可移植的 SQLSTATE 码和驱动错误文本匹配，使包不需要导入
+// 驱动专用错误类型。
+func isRetryableSerializationError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "40001"): // postgres serialization_failure
+		return true
+	case strings.Contains(msg, "40p01"): // postgres deadlock_detected
+		return true
+	case strings.Contains(msg, "serialization failure"):
+		return true
+	case strings.Contains(msg, "could not serialize"):
+		return true
+	case strings.Contains(msg, "deadlock"): // mysql 1213, postgres text
+		return true
+	case strings.Contains(msg, "lock wait timeout"): // mysql 1205
+		return true
+	case strings.Contains(msg, "database is locked"): // sqlite busy
+		return true
+	case strings.Contains(msg, "database table is locked"): // sqlite busy
+		return true
+	default:
+		return false
+	}
+}
+
+// compactMetricWithinTx is the actual compaction logic, meant to be called
+// within a transaction. The tx parameter is passed explicitly to all operations
+// that need transactional consistency.
+func (s *Store) compactMetricWithinTx(ctx context.Context, metricName string, now time.Time, policy RollupPolicy, tx *sql.Tx) (int, error) {
+	if !policy.Enabled() {
 		return 0, nil
 	}
-	return s.mergeRollupBucketsWithDictionaryTx(ctx, metricName, policy.Tiers[0].Interval, minute, newRollupDictionaryCache(), tx)
+	if policy.RawRetention > 0 {
+		return s.compactMetricIncrementalWithinTx(ctx, metricName, now, policy, tx)
+	}
+	return s.compactMetricFullWithinTx(ctx, metricName, now, policy, tx)
 }
 
-// replaceMinuteRollupsTx overwrites rebuilt minute buckets, then recomputes
-// only their affected ancestors from the stored finer tier. This keeps late
-// raw upserts idempotent even though t-digests cannot remove observations.
-func (s *Store) replaceMinuteRollupsTx(ctx context.Context, metricName string, policy RollupPolicy, replacements map[rollupKey]*rollupBucket, tx *sql.Tx) error {
-	if len(replacements) == 0 || len(policy.Tiers) == 0 {
-		return nil
+// compactMetricIncrementalWithinTx rolls raw points crossing the hot-data
+// cutoff into the finest tier, then hands expired fine buckets to the next tier.
+// Source buckets are deleted only after the destination write succeeds.
+func (s *Store) compactMetricIncrementalWithinTx(ctx context.Context, metricName string, now time.Time, policy RollupPolicy, tx *sql.Tx) (int, error) {
+	comp := policy.compression()
+	rawCutoff := policy.rawCutoff(now)
+	delta, err := s.buildFinestTierBefore(ctx, tx, metricName, policy.Tiers[0].Interval, comp, rawCutoff)
+	if err != nil {
+		return 0, err
 	}
-	cache := newRollupDictionaryCache()
-	keys := make([]rollupKey, 0, len(replacements))
-	for key := range replacements {
-		keys = append(keys, key)
+
+	written, err := s.mergeRollupBucketsTx(ctx, metricName, policy.Tiers[0].Interval, delta, tx)
+	if err != nil {
+		return 0, err
 	}
-	sortRollupKeys(keys)
-	for _, key := range keys {
-		bucket := replacements[key]
-		if bucket == nil || bucket.count == 0 {
-			if err := s.deleteRollupBucketTx(ctx, metricName, policy.Tiers[0].Interval, key, tx); err != nil {
-				return err
-			}
+	if err := s.propagatePingClosedHoursTx(ctx, metricName, policy, delta, tx); err != nil {
+		return written, err
+	}
+	handedOff, err := s.handoffExpiredRollupTiersTx(ctx, metricName, now, policy, tx)
+	if err != nil {
+		return written, err
+	}
+	if err := s.expireDirectPingHourBucketsTx(ctx, metricName, now, policy, tx); err != nil {
+		return written, err
+	}
+	return written + handedOff, nil
+}
+
+func (s *Store) compactMetricIncrementalRangeWithinTx(ctx context.Context, metricName string, start, before time.Time, policy RollupPolicy, tx *sql.Tx) (int, error) {
+	comp := policy.compression()
+	delta, err := s.buildFinestTierRange(ctx, tx, metricName, policy.Tiers[0].Interval, comp, start, before)
+	if err != nil {
+		return 0, err
+	}
+
+	written, err := s.mergeRollupBucketsTx(ctx, metricName, policy.Tiers[0].Interval, delta, tx)
+	if err != nil {
+		return 0, err
+	}
+	if err := s.propagatePingClosedHoursTx(ctx, metricName, policy, delta, tx); err != nil {
+		return written, err
+	}
+	handedOff, err := s.handoffExpiredRollupTiersTx(ctx, metricName, before, policy, tx)
+	if err != nil {
+		return written, err
+	}
+	return written + handedOff, nil
+}
+
+// obsoleteRollupIntervals keeps the direct ping hour summary when retention
+// trimming would otherwise treat that resolution as unused.
+//
+// obsoleteRollupIntervals 在保留期裁剪把小时分辨率当成无用档时，仍留下延迟的
+// 直接小时汇总。
+func obsoleteRollupIntervals(metricName string, intervals []time.Duration) []time.Duration {
+	if metricName != sqliteMergedPingLatencyMetric {
+		return intervals
+	}
+	kept := make([]time.Duration, 0, len(intervals))
+	for _, interval := range intervals {
+		if interval == time.Hour {
 			continue
 		}
-		if err := s.upsertRollupWithDictionaryTx(ctx, metricName, policy.Tiers[0].Interval, key, bucket, cache, tx); err != nil {
-			return err
-		}
+		kept = append(kept, interval)
 	}
-
-	return nil
+	return kept
 }
 
-func (s *Store) rebuildRollupBucketTx(ctx context.Context, metricName string, fineInterval, coarseInterval time.Duration, key rollupKey, tx *sql.Tx) (*rollupBucket, error) {
-	start := key.bucket
-	end := start + coarseInterval.Milliseconds()
-	columns := "s.entity_id, s.tags_hash, s.tags, l.labels_hash, l.labels, r.bucket_milli, r.count, r.sum, r.sum_sq, r.min_val, r.max_val, r.first_val, r.first_ts_milli, r.last_val, r.last_ts_milli, r.digest"
-	query := fmt.Sprintf(`SELECT %s FROM %s r
-		JOIN %s s ON s.id = r.series_id
-		JOIN %s d ON d.id = r.resolution_id
-		JOIN %s l ON l.id = r.label_id
-		WHERE s.metric_name = %s AND s.entity_id = %s AND s.tags_hash = %s
-			AND l.labels_hash = %s AND d.resolution_milli = %s
-			AND r.bucket_milli >= %s AND r.bucket_milli < %s
-		ORDER BY r.bucket_milli ASC`,
-		columns, s.tables.rollups, s.tables.series, s.tables.resolutions, s.tables.labels,
-		s.dialect.placeholder(1), s.dialect.placeholder(2), s.dialect.placeholder(3),
-		s.dialect.placeholder(4), s.dialect.placeholder(5), s.dialect.placeholder(6), s.dialect.placeholder(7))
-	rows, err := tx.QueryContext(ctx, query, metricName, key.entityID, key.tagsHash, key.labelsHash, fineInterval.Milliseconds(), start, end)
-	if err != nil {
-		return nil, err
+// propagatePingClosedHoursTx keeps an hour summary for ping latency while the
+// minute tier still owns those samples. Dashboard reads the finished hours
+// from this summary. The samples also stay in the minute tier.
+//
+// propagatePingClosedHoursTx 在分钟档仍保留这些样本时，为延迟再记一份小时汇总。
+// 仪表盘读取已经结束的小时时用这份汇总。样本本身仍留在分钟档。
+func (s *Store) propagatePingClosedHoursTx(ctx context.Context, metricName string, policy RollupPolicy, delta map[rollupKey]*rollupBucket, tx *sql.Tx) error {
+	if metricName != sqliteMergedPingLatencyMetric || len(delta) == 0 || len(policy.Tiers) == 0 {
+		return nil
 	}
-	stored, err := scanStoredRollupsForMaintenance(rows, true, s.cfg.RollupPolicy.compression())
-	_ = rows.Close()
-	if err != nil {
-		return nil, err
+	finest := policy.Tiers[0].Interval
+	if finest <= 0 || time.Hour%finest != 0 {
+		return nil
 	}
-	if len(stored) == 0 {
-		return nil, nil
-	}
-	bucket := newRollupBucket(s.cfg.RollupPolicy.compression())
-	for _, row := range stored {
-		if bucket.count == 0 {
-			bucket.tagsHash, bucket.tagsJSON = row.bucketData.tagsHash, row.bucketData.tagsJSON
-			bucket.labelsHash, bucket.labelsJSON = row.bucketData.labelsHash, row.bucketData.labelsJSON
-		}
-		bucket.mergeStored(row.bucketData)
-	}
-	return bucket, nil
-}
-
-func (s *Store) deleteRollupBucketTx(ctx context.Context, metricName string, interval time.Duration, key rollupKey, tx *sql.Tx) error {
-	query := fmt.Sprintf(`DELETE FROM %s WHERE bucket_milli = %s
-		AND resolution_id IN (SELECT id FROM %s WHERE resolution_milli = %s)
-		AND series_id IN (SELECT id FROM %s WHERE metric_name = %s AND entity_id = %s AND tags_hash = %s)
-		AND label_id IN (SELECT id FROM %s WHERE labels_hash = %s)`,
-		s.tables.rollups, s.dialect.placeholder(1),
-		s.tables.resolutions, s.dialect.placeholder(2),
-		s.tables.series, s.dialect.placeholder(3), s.dialect.placeholder(4), s.dialect.placeholder(5),
-		s.tables.labels, s.dialect.placeholder(6))
-	_, err := tx.ExecContext(ctx, query, key.bucket, interval.Milliseconds(), metricName, key.entityID, key.tagsHash, key.labelsHash)
+	hours := buildCoarserBucketsFromDelta(delta, time.Hour, policy.compression())
+	_, err := s.mergeRollupBucketsTx(ctx, metricName, time.Hour, hours, tx)
 	return err
 }
 
-func buildCoarserBucketsFromDelta(delta map[rollupKey]*rollupBucket, interval time.Duration, compression float64) map[rollupKey]*rollupBucket {
-	out := make(map[rollupKey]*rollupBucket, len(delta))
-	for key, source := range delta {
-		coarse := rollupKey{
-			entityID: key.entityID, tagsHash: key.tagsHash, labelsHash: key.labelsHash,
-			bucket: bucketStartMillis(key.bucket, interval.Milliseconds()),
+// expireDirectPingHourBucketsTx drops hour summaries that outlive the minute
+// tier when the active policy has no hour tier of its own. A retained hour
+// tier is cleaned up by the normal retention ladder.
+//
+// expireDirectPingHourBucketsTx 在当前策略没有小时档时，删掉比分钟档更老的
+// 小时汇总。策略里本来就有小时档时，仍由原来的保留期限清理。
+func (s *Store) expireDirectPingHourBucketsTx(ctx context.Context, metricName string, now time.Time, policy RollupPolicy, tx *sql.Tx) error {
+	if metricName != sqliteMergedPingLatencyMetric || len(policy.Tiers) == 0 {
+		return nil
+	}
+	for _, tier := range policy.Tiers {
+		if tier.Interval == time.Hour {
+			return nil
 		}
-		bucket := out[coarse]
-		if bucket == nil {
-			bucket = newRollupBucket(compression)
-			bucket.tagsHash, bucket.tagsJSON = source.tagsHash, source.tagsJSON
-			bucket.labelsHash, bucket.labelsJSON = source.labelsHash, source.labelsJSON
-			out[coarse] = bucket
+	}
+	cutoff := alignRollupRetentionCutoff(now.Add(-policy.Tiers[0].Retention), time.Hour)
+	return s.deleteRollupsBeforeTx(ctx, metricName, time.Hour, cutoff, tx)
+}
+
+// compactMetricFullWithinTx retains the rebuild behavior required when raw
+// points are kept forever and therefore cannot act as a consumed delta queue.
+func (s *Store) compactMetricFullWithinTx(ctx context.Context, metricName string, now time.Time, policy RollupPolicy, tx *sql.Tx) (int, error) {
+	comp := policy.compression()
+
+	written := 0
+	var prevInterval time.Duration
+	var prevDelta map[rollupKey]*rollupBucket
+	rawCutoff := policy.rawCutoff(now)
+
+	for tierIdx, tier := range policy.Tiers {
+		var buckets map[rollupKey]*rollupBucket
+		var currentDelta map[rollupKey]*rollupBucket
+		var err error
+		// Reads must run on the transaction itself, not s.reader(): with a
+		// single-connection pool (SQLite MaxOpenConns=1) the tx already holds
+		// the only connection, so a pool read here would deadlock.
+		if tierIdx == 0 {
+			buckets, err = s.buildFinestTier(ctx, tx, metricName, tier.Interval, comp)
+			if err == nil && !rawCutoff.IsZero() {
+				cutoffNano := rawCutoff.UnixNano()
+				for k := range buckets {
+					if k.bucket >= cutoffNano {
+						delete(buckets, k)
+					}
+				}
+			}
+			if !rawCutoff.IsZero() {
+				currentDelta = buckets
+			}
+		} else {
+			buckets, err = s.buildCoarserTier(ctx, tx, metricName, prevInterval, tier.Interval, comp)
+			if prevDelta != nil {
+				currentDelta = buildCoarserBucketsFromDelta(prevDelta, tier.Interval, comp)
+			}
 		}
-		bucket.mergeStored(source)
+
+		if err != nil {
+			return written, err
+		}
+		// For the finest tier only, merge buckets older than the raw cutoff:
+		// those buckets may already have a retained rollup while only late raw
+		// samples remain in the raw table.
+		var n int
+		if tierIdx == 0 && !rawCutoff.IsZero() {
+			n, err = s.writeRollupBucketsWithMergePointTx(ctx, metricName, tier.Interval, buckets, rawCutoff, time.Time{}, nil, tx)
+		} else if tierIdx > 0 {
+			deltaCutoff := alignRollupRetentionCutoff(now.Add(-policy.Tiers[tierIdx-1].Retention), tier.Interval)
+			n, err = s.writeRollupBucketsWithMergePointTx(ctx, metricName, tier.Interval, buckets, time.Time{}, deltaCutoff, currentDelta, tx)
+		} else {
+			n, err = s.writeRollupBucketsTx(ctx, metricName, tier.Interval, buckets, tx)
+		}
+		if err != nil {
+			return written, err
+		}
+		written += n
+		prevInterval = tier.Interval
+		prevDelta = currentDelta
+	}
+
+	if err := s.enforceRetentionWithinTx(ctx, metricName, now, policy, tx); err != nil {
+		return written, err
+	}
+	return written, nil
+}
+
+// enforceRetentionWithinTx trims raw and rollup tiers after coarser data has
+// been materialized. Cutoffs retain a bucket that straddles the boundary.
+func (s *Store) enforceRetentionWithinTx(ctx context.Context, metricName string, now time.Time, policy RollupPolicy, tx *sql.Tx) error {
+	if policy.RawRetention > 0 {
+		if _, err := s.DeleteBeforeTx(ctx, metricName, policy.rawCutoff(now), tx); err != nil {
+			return err
+		}
+	}
+	for i, tier := range policy.Tiers {
+		alignment := tier.Interval
+		if i+1 < len(policy.Tiers) {
+			alignment = policy.Tiers[i+1].Interval
+		}
+		cutoff := alignRollupRetentionCutoff(now.Add(-tier.Retention), alignment)
+		if err := s.deleteRollupsBeforeTx(ctx, metricName, tier.Interval, cutoff, tx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// deleteRollupsForIntervalsTx removes rows from resolutions that are no longer
+// part of a metric's effective retention policy.
+func (s *Store) deleteRollupsForIntervalsTx(ctx context.Context, metricName string, intervals []time.Duration, tx *sql.Tx) error {
+	if len(intervals) == 0 {
+		return nil
+	}
+	if s.sqliteStorageV4 {
+		resolutions := make([]int64, len(intervals))
+		for index, interval := range intervals {
+			resolutions[index] = interval.Nanoseconds()
+		}
+		_, err := s.deleteSQLiteV4RollupsTx(ctx, tx, Query{MetricName: metricName}, resolutions, nil)
+		return err
+	}
+	args := make([]any, 1, len(intervals)+1)
+	args[0] = metricName
+	placeholders := make([]string, len(intervals))
+	for i, interval := range intervals {
+		placeholders[i] = s.dialect.placeholder(i + 2)
+		args = append(args, interval.Nanoseconds())
+	}
+	sqlText := fmt.Sprintf(
+		`DELETE FROM %s WHERE metric_name = %s AND resolution_nano IN (%s)`,
+		s.tables.rollups, s.dialect.placeholder(1), strings.Join(placeholders, ", "),
+	)
+	_, err := tx.ExecContext(ctx, sqlText, args...)
+	return err
+}
+
+func alignRollupRetentionCutoff(cutoff time.Time, nextInterval time.Duration) time.Time {
+	if nextInterval <= 0 {
+		return cutoff.UTC()
+	}
+	return time.Unix(0, floorDivNano(cutoff.UTC().UnixNano(), nextInterval.Nanoseconds())).UTC()
+}
+
+// rollupKey identifies one rollup cell. The tag dimension (tagsHash) is part of
+// the key so points carrying different tags never collapse into the same bucket.
+//
+// rollupKey 标识一个 rollup 单元；tagsHash 是 key 的一部分，确保不同标签
+// 的点不会落入同一个桶。
+type rollupKey struct {
+	// entityID is the entity dimension of the rollup cell.
+	//
+	// entityID 是 rollup 单元的实体维度。
+	entityID string
+	// tagsHash is the stable fingerprint of the tag set.
+	//
+	// tagsHash 是标签集合的稳定指纹。
+	tagsHash string
+	// bucket is the bucket start timestamp in nanoseconds.
+	//
+	// bucket 是桶起始时间的纳秒时间戳。
+	bucket int64
+}
+
+// buildFinestTier scans raw points for the metric and groups them into buckets
+// of the given interval, keyed by (entity, tag set, bucket-start). Each point's
+// tag map determines which series it belongs to.
+//
+// buildFinestTier 扫描某指标的原始点，并按给定 interval 分桶，key 为
+// （实体、标签集合、桶起点）。每个点的标签 map 决定它属于哪条序列。
+func (s *Store) buildFinestTier(ctx context.Context, q querier, metricName string, interval time.Duration, comp float64) (map[rollupKey]*rollupBucket, error) {
+	return s.buildFinestTierRange(ctx, q, metricName, interval, comp, time.Time{}, time.Time{})
+}
+
+// buildFinestTierBefore aggregates only raw points older than before. A zero
+// cutoff preserves the full-rebuild behavior used when raw is retained forever.
+func (s *Store) buildFinestTierBefore(ctx context.Context, q querier, metricName string, interval time.Duration, comp float64, before time.Time) (map[rollupKey]*rollupBucket, error) {
+	return s.buildFinestTierRange(ctx, q, metricName, interval, comp, time.Time{}, before)
+}
+
+func (s *Store) metricRequiresQuantiles(ctx context.Context, q querier, metricName string) bool {
+	if defs, _, err := s.loadDefinitionsCachedOn(ctx, q); err == nil {
+		if def, ok := defs[metricName]; ok && len(def.Metadata) > 0 {
+			switch strings.ToLower(strings.TrimSpace(def.Metadata["quantiles"])) {
+			case "false", "0", "no":
+				return false
+			case "true", "1", "yes":
+				return true
+			}
+		}
+	}
+	_, skip := builtinNonQuantileMetrics[metricName]
+	return !skip
+}
+
+// metricAllowsDigestlessRollups reports whether a metric may legitimately have
+// rollup buckets stored without a TDigest sketch (either because quantiles are
+// disabled for it, or because it is in builtinNonQuantileMetrics and retains
+// older digestless rollup blocks after Metadata["quantiles"]="true" was set).
+// Digestless buckets keep digest=nil (returning 0 on percentile queries) rather
+// than fabricating interpolated percentiles.
+func (s *Store) metricAllowsDigestlessRollups(ctx context.Context, q querier, metricName string) bool {
+	if _, builtin := builtinNonQuantileMetrics[metricName]; builtin {
+		return true
+	}
+	return !s.metricRequiresQuantiles(ctx, q, metricName)
+}
+
+func (s *Store) buildFinestTierRange(ctx context.Context, q querier, metricName string, interval time.Duration, comp float64, start, before time.Time) (map[rollupKey]*rollupBucket, error) {
+	size := interval.Nanoseconds()
+	out := make(map[rollupKey]*rollupBucket)
+	includeDigest := s.metricRequiresQuantiles(ctx, q, metricName)
+	if s.sqliteStorageV4 {
+		startNano := int64(math.MinInt64)
+		if !start.IsZero() {
+			startNano = start.UTC().UnixNano()
+		}
+		endNano := int64(math.MaxInt64)
+		if !before.IsZero() {
+			beforeNano := before.UTC().UnixNano()
+			if beforeNano == math.MinInt64 || beforeNano <= startNano {
+				return out, nil
+			}
+			endNano = beforeNano - 1
+		}
+		points, err := s.querySQLiteV4(ctx, q, Query{
+			MetricName: metricName,
+			Start:      time.Unix(0, startNano).UTC(),
+			End:        time.Unix(0, endNano).UTC(),
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, point := range points {
+			hash, canonical, err := tagsFingerprint(point.Tags)
+			if err != nil {
+				return nil, err
+			}
+			ts := point.Timestamp.UnixNano()
+			bucket := floorDivNano(ts, size)
+			key := rollupKey{entityID: point.EntityID, tagsHash: hash, bucket: bucket}
+			stored := out[key]
+			if stored == nil {
+				stored = newRollupBucketWithDigest(comp, includeDigest)
+				stored.tagsHash = hash
+				stored.tagsJSON = canonical
+				out[key] = stored
+			}
+			stored.addMetricPoint(metricName, point.Value, ts)
+		}
+		return out, nil
+	}
+	args := []any{metricName}
+	where := "metric_name = " + s.dialect.placeholder(1)
+	if !start.IsZero() {
+		args = append(args, start.UTC().UnixNano())
+		where += " AND ts_nano >= " + s.dialect.placeholder(len(args))
+	}
+	if !before.IsZero() {
+		args = append(args, before.UTC().UnixNano())
+		where += " AND ts_nano < " + s.dialect.placeholder(len(args))
+	}
+	sqlText := fmt.Sprintf(
+		`SELECT entity_id, ts_nano, value, tags FROM %s WHERE %s ORDER BY ts_nano ASC`,
+		s.tables.points, where,
+	)
+	rows, err := q.QueryContext(ctx, sqlText, args...)
+
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var entityID string
+		var ts int64
+		var value float64
+		var rawTags any
+		if err := rows.Scan(&entityID, &ts, &value, &rawTags); err != nil {
+			return nil, err
+		}
+		tags, err := decodeMap(rawTags)
+		if err != nil {
+			return nil, err
+		}
+		hash, canonical, err := tagsFingerprint(tags)
+		if err != nil {
+			return nil, err
+		}
+		bucket := floorDivNano(ts, size)
+		k := rollupKey{entityID: entityID, tagsHash: hash, bucket: bucket}
+		b := out[k]
+		if b == nil {
+			b = newRollupBucketWithDigest(comp, includeDigest)
+			b.tagsHash = hash
+			b.tagsJSON = canonical
+			out[k] = b
+		}
+		b.addMetricPoint(metricName, value, ts)
+	}
+	return out, rows.Err()
+}
+
+// buildCoarserTier composes a coarser tier from the already-stored finer tier:
+// it reads the finer rollup rows and merges every finer bucket into the coarse
+// bucket that shares its (entity, tag set). Tag identity is preserved end to
+// end, so a coarse series only ever merges finer buckets of the same tag set.
+//
+// buildCoarserTier 基于已存储的细层 rollup 合成更粗层：它读取细层 rollup 行，
+// 并把每个细桶合并进共享相同（实体、标签集合）的粗桶。标签身份会端到端保留，
+// 因此一条粗粒度序列只会合并相同标签集合的细桶。
+func (s *Store) buildCoarserTier(ctx context.Context, q querier, metricName string, fineInterval, coarseInterval time.Duration, comp float64) (map[rollupKey]*rollupBucket, error) {
+	coarseSize := coarseInterval.Nanoseconds()
+	out := make(map[rollupKey]*rollupBucket)
+	includeDigest := s.metricRequiresQuantiles(ctx, q, metricName)
+	fineRows, err := s.scanRollupRows(ctx, q, metricName, fineInterval)
+
+	if err != nil {
+		return nil, err
+	}
+	for _, fr := range fineRows {
+		bucket := floorDivNano(fr.bucket, coarseSize)
+		k := rollupKey{entityID: fr.entityID, tagsHash: fr.bucketData.tagsHash, bucket: bucket}
+		b := out[k]
+		if b == nil {
+			b = newRollupBucketWithDigest(comp, includeDigest)
+			b.tagsHash = fr.bucketData.tagsHash
+			b.tagsJSON = fr.bucketData.tagsJSON
+			out[k] = b
+		}
+		b.mergeStored(fr.bucketData)
+	}
+	return out, nil
+}
+
+func buildCoarserBucketsFromDelta(delta map[rollupKey]*rollupBucket, coarseInterval time.Duration, comp float64) map[rollupKey]*rollupBucket {
+	out := make(map[rollupKey]*rollupBucket)
+	if len(delta) == 0 {
+		return out
+	}
+	coarseSize := coarseInterval.Nanoseconds()
+	keys := make([]rollupKey, 0, len(delta))
+	for key := range delta {
+		keys = append(keys, key)
+	}
+	sortRollupKeys(keys)
+	for _, k := range keys {
+		src := delta[k]
+		bucket := floorDivNano(k.bucket, coarseSize)
+		ck := rollupKey{entityID: k.entityID, tagsHash: k.tagsHash, bucket: bucket}
+		b := out[ck]
+		if b == nil {
+			b = newRollupBucketWithDigest(comp, src != nil && src.digest != nil)
+			b.tagsHash = src.tagsHash
+			b.tagsJSON = src.tagsJSON
+			out[ck] = b
+		}
+		b.mergeStored(src)
 	}
 	return out
 }
 
-func (s *Store) mergeRollupBucketsWithDictionaryTx(ctx context.Context, metricName string, interval time.Duration, buckets map[rollupKey]*rollupBucket, cache *rollupDictionaryCache, tx *sql.Tx) (int, error) {
+// storedRollup represents a rollup row reconstructed from storage.
+//
+// storedRollup 表示从存储中还原的一行 rollup 数据。
+type storedRollup struct {
+	// entityID is the entity stored on the rollup row.
+	//
+	// entityID 是 rollup 行中保存的实体。
+	entityID string
+	// bucket is the stored bucket start timestamp in nanoseconds.
+	//
+	// bucket 是存储的桶起始纳秒时间戳。
+	bucket int64
+	// bucketData is the reconstructed in-memory accumulator for the row.
+	//
+	// bucketData 是该行还原出的内存累加器。
+	bucketData *rollupBucket
+}
+
+// scanRollupRows loads all rollup rows for a metric at a given resolution and
+// reconstructs their in-memory accumulators (including tag identity and the
+// decoded t-digest).
+//
+// scanRollupRows 读取某指标在给定分辨率下的所有 rollup 行，并还原它们的
+// 内存累加器（包括标签身份和解码后的 t-digest）。
+func (s *Store) scanRollupRows(ctx context.Context, q querier, metricName string, interval time.Duration) ([]storedRollup, error) {
+	if s.sqliteStorageV4 {
+		return s.querySQLiteV4Rollups(ctx, q, metricName, "", nil, interval.Nanoseconds(), math.MinInt64, math.MaxInt64, true)
+	}
+	sqlText := fmt.Sprintf(
+		`SELECT entity_id, tags_hash, tags, bucket_nano, count, sum, sum_sq, min_val, max_val, first_val, first_ts, last_val, last_ts, digest
+		 FROM %s WHERE metric_name = %s AND resolution_nano = %s ORDER BY bucket_nano ASC`,
+		s.tables.rollups, s.dialect.placeholder(1), s.dialect.placeholder(2),
+	)
+	rows, err := q.QueryContext(ctx, sqlText, metricName, interval.Nanoseconds())
+
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanStoredRollups(rows, true)
+}
+
+// mergeRollupBucketsTx merges a consumed raw-data delta into the affected
+// rollup buckets. Existing buckets are read by their indexed primary key, so a
+// compact run performs work proportional to new/late data rather than to the
+// complete retained history.
+func (s *Store) mergeRollupBucketsTx(ctx context.Context, metricName string, interval time.Duration, buckets map[rollupKey]*rollupBucket, tx *sql.Tx) (int, error) {
+	return s.mergeRollupBucketsModeTx(ctx, metricName, interval, buckets, false, tx)
+}
+
+func (s *Store) mergeRollupBucketsModeTx(ctx context.Context, metricName string, interval time.Duration, buckets map[rollupKey]*rollupBucket, replaceExisting bool, tx *sql.Tx) (int, error) {
 	if len(buckets) == 0 {
 		return 0, nil
 	}
+
 	keys := make([]rollupKey, 0, len(buckets))
 	for key := range buckets {
 		keys = append(keys, key)
 	}
-	sortRollupKeys(keys)
-	// 批量读现有行并合并
-	existing, err := s.readRollupBucketsBatchTx(ctx, metricName, interval, keys, buckets, cache, tx)
-	if err != nil {
-		return 0, err
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].entityID != keys[j].entityID {
+			return keys[i].entityID < keys[j].entityID
+		}
+		if keys[i].tagsHash != keys[j].tagsHash {
+			return keys[i].tagsHash < keys[j].tagsHash
+		}
+		return keys[i].bucket < keys[j].bucket
+	})
+
+	stmt := ""
+	if !s.sqliteStorageV4 {
+		stmt = s.rollupUpsertSQL()
 	}
-	rows := make([]normalizedRollupRow, 0, len(keys))
+	resolution := interval.Nanoseconds()
+	createdAt := time.Now().UTC().UnixNano()
 	for _, key := range keys {
 		bucket := buckets[key]
-		key.bucket = normalizeBucketMillis(key.bucket)
-		if old := existing[key]; old != nil {
-			old.mergeStored(bucket)
-			bucket = old
-		}
-		seriesID, err := cache.seriesID(ctx, s, tx, metricName, key, bucket.tagsJSON)
+		existing, err := s.readRollupBucketTx(ctx, metricName, key.entityID, key.tagsHash, interval, key.bucket, tx)
 		if err != nil {
 			return 0, err
 		}
-		labelID, err := cache.labelID(ctx, s, tx, key.labelsHash, bucket.labelsJSON)
+		if existing != nil && !replaceExisting {
+			existing.mergeStored(bucket)
+			bucket = existing
+		}
+		tagsJSON := bucket.tagsJSON
+		if tagsJSON == "" {
+			tagsJSON = "{}"
+		}
+		if s.sqliteStorageV4 {
+			err = s.upsertSQLiteV8RollupValueTx(ctx, tx, metricName, key, tagsJSON, resolution, bucket, createdAt)
+		} else {
+			_, err = tx.ExecContext(ctx, stmt,
+				metricName, key.entityID, key.tagsHash, tagsJSON, resolution, key.bucket,
+				bucket.count, bucket.sum, bucket.sumSq, bucket.min, bucket.max,
+				bucket.firstVal, bucket.firstTS, bucket.lastVal, bucket.lastTS,
+				bucket.digest.Encode(), createdAt,
+			)
+		}
 		if err != nil {
-			return 0, err
-		}
-		resolutionID, err := cache.resolutionID(ctx, s, tx, interval)
-		if err != nil {
-			return 0, err
-		}
-		rows = append(rows, normalizedRollupRow{
-			seriesID: seriesID, resolutionID: resolutionID, labelID: labelID,
-			bucketMilli: key.bucket, count: bucket.count, sum: bucket.sum, sumSq: bucket.sumSq,
-			min: bucket.min, max: bucket.max, firstVal: bucket.firstVal, firstTSMilli: bucket.firstTS,
-			lastVal: bucket.lastVal, lastTSMilli: bucket.lastTS, digest: bucket.encodedDigest(),
-			createdAtMilli: timeMillis(time.Now()),
-		})
-	}
-	for start := 0; start < len(rows); start += coarseRollupWriteBatchSize {
-		end := start + coarseRollupWriteBatchSize
-		if end > len(rows) {
-			end = len(rows)
-		}
-		if err := s.upsertNormalizedRollupRowsTx(ctx, rows[start:end], tx); err != nil {
 			return 0, err
 		}
 	}
 	return len(keys), nil
 }
 
-// readRollupBucketsBatchTx 批量读出给定 keys 中已存在的行，按 key 返回。
-func (s *Store) readRollupBucketsBatchTx(ctx context.Context, metricName string, interval time.Duration, keys []rollupKey, buckets map[rollupKey]*rollupBucket, cache *rollupDictionaryCache, tx *sql.Tx) (map[rollupKey]*rollupBucket, error) {
-	if len(keys) == 0 {
-		return nil, nil
-	}
-	resolutionID, err := cache.resolutionID(ctx, s, tx, interval)
-	if err != nil {
-		return nil, err
-	}
-	// 按 bucket_milli 分组，每组收集 series_id
-	type batchKey struct {
-		bucket int64
-		labels string
-	}
-	groups := make(map[batchKey][]rollupKey)
-	for _, key := range keys {
-		bk := batchKey{bucket: normalizeBucketMillis(key.bucket), labels: key.labelsHash}
-		groups[bk] = append(groups[bk], key)
-	}
-	result := make(map[rollupKey]*rollupBucket)
-	for bk, gkeys := range groups {
-		seriesIDs := make([]int64, 0, len(gkeys))
-		keyBySeries := make(map[int64]rollupKey, len(gkeys))
-		for _, k := range gkeys {
-			sid, err := cache.seriesID(ctx, s, tx, metricName, k, buckets[k].tagsJSON)
-			if err != nil {
-				return nil, err
-			}
-			seriesIDs = append(seriesIDs, sid)
-			keyBySeries[sid] = k
-		}
-		labelID, err := cache.labelID(ctx, s, tx, bk.labels, buckets[gkeys[0]].labelsJSON)
-		if err != nil {
-			return nil, err
-		}
-		// IN 子句：每批最多 500 个 series_id
-		for start := 0; start < len(seriesIDs); start += 500 {
-			end := start + 500
-			if end > len(seriesIDs) {
-				end = len(seriesIDs)
-			}
-			batch := seriesIDs[start:end]
-			placeholders := make([]string, len(batch))
-			args := make([]any, 0, len(batch)+3)
-			for i := range batch {
-				placeholders[i] = s.dialect.placeholder(i + 1)
-				args = append(args, batch[i])
-			}
-			args = append(args, resolutionID, bk.bucket, labelID)
-			sqlText := fmt.Sprintf(`SELECT r.series_id, r.count, r.sum, r.sum_sq, r.min_val, r.max_val, r.first_val, r.first_ts_milli, r.last_val, r.last_ts_milli, r.digest, s.tags, l.labels
-				FROM %s r JOIN %s s ON s.id = r.series_id JOIN %s l ON l.id = r.label_id
-				WHERE r.series_id IN (%s) AND r.resolution_id = %s AND r.bucket_milli = %s AND r.label_id = %s`,
-				s.tables.rollups, s.tables.series, s.tables.labels,
-				joinSQL(placeholders), s.dialect.placeholder(len(batch)+1), s.dialect.placeholder(len(batch)+2), s.dialect.placeholder(len(batch)+3),
-			)
-			rows, err := tx.QueryContext(ctx, sqlText, args...)
-			if err != nil {
-				return nil, err
-			}
-			for rows.Next() {
-				var seriesID, count, firstTS, lastTS int64
-				var sum, sumSq, min, max, firstVal, lastVal float64
-				var digest []byte
-				var tags, labels any
-				if err := rows.Scan(&seriesID, &count, &sum, &sumSq, &min, &max, &firstVal, &firstTS, &lastVal, &lastTS, &digest, &tags, &labels); err != nil {
-					rows.Close()
-					return nil, err
-				}
-				tagsJSON, err := rawJSONToString(tags)
-				if err != nil {
-					rows.Close()
-					return nil, err
-				}
-				labelsJSON, err := rawJSONToString(labels)
-				if err != nil {
-					rows.Close()
-					return nil, err
-				}
-				d, err := digestFromRollup(count, min, max, digest, s.cfg.RollupPolicy.compression())
-				if err != nil {
-					rows.Close()
-					return nil, err
-				}
-				key := keyBySeries[seriesID]
-				result[key] = &rollupBucket{count: count, sum: sum, sumSq: sumSq, min: min, max: max, firstVal: firstVal, firstTS: firstTS, lastVal: lastVal, lastTS: lastTS, digest: d, tagsHash: key.tagsHash, tagsJSON: tagsJSON, labelsHash: key.labelsHash, labelsJSON: labelsJSON}
-			}
-			rows.Close()
-		}
-	}
-	return result, nil
-}
-
-// writeRollupBucketsTx is retained for package callers and tests. It uses the
-// same merge-safe path as normal sealed-minute writes.
+// writeRollupBucketsTx upserts buckets within an existing transaction.
 func (s *Store) writeRollupBucketsTx(ctx context.Context, metricName string, interval time.Duration, buckets map[rollupKey]*rollupBucket, tx *sql.Tx) (int, error) {
-	return s.mergeRollupBucketsWithDictionaryTx(ctx, metricName, interval, buckets, newRollupDictionaryCache(), tx)
+	return s.writeRollupBucketsWithMergePointTx(ctx, metricName, interval, buckets, time.Time{}, time.Time{}, nil, tx)
 }
 
-func (s *Store) readRollupBucketTx(ctx context.Context, metricName string, key rollupKey, interval time.Duration, tx *sql.Tx) (*rollupBucket, error) {
-	sqlText := fmt.Sprintf(`SELECT r.count, r.sum, r.sum_sq, r.min_val, r.max_val, r.first_val, r.first_ts_milli, r.last_val, r.last_ts_milli, r.digest, s.tags, l.labels
-		FROM %s r JOIN %s s ON s.id = r.series_id JOIN %s d ON d.id = r.resolution_id JOIN %s l ON l.id = r.label_id
-		WHERE s.metric_name = %s AND s.entity_id = %s AND s.tags_hash = %s AND d.resolution_milli = %s AND r.bucket_milli = %s AND l.labels_hash = %s`,
-		s.tables.rollups, s.tables.series, s.tables.resolutions, s.tables.labels,
-		s.dialect.placeholder(1), s.dialect.placeholder(2), s.dialect.placeholder(3), s.dialect.placeholder(4), s.dialect.placeholder(5), s.dialect.placeholder(6),
-	)
-	var count, firstTS, lastTS int64
-	var sum, sumSq, min, max, firstVal, lastVal float64
-	var digest []byte
-	var tags, labels any
-	err := tx.QueryRowContext(ctx, sqlText, metricName, key.entityID, key.tagsHash, interval.Milliseconds(), key.bucket, key.labelsHash).Scan(
-		&count, &sum, &sumSq, &min, &max, &firstVal, &firstTS, &lastVal, &lastTS, &digest, &tags, &labels,
-	)
-	if err == sql.ErrNoRows {
-		return nil, nil
+// writeRollupBucketsWithMergePointTx is the transactional version that executes
+// all operations within an existing transaction. deltaCutoff marks coarser
+// buckets whose source tier may already have aged out; a smaller recomputed
+// bucket in that region is treated as late-arriving delta data and merged into
+// the retained coarse bucket instead of replacing it.
+func (s *Store) writeRollupBucketsWithMergePointTx(ctx context.Context, metricName string, interval time.Duration, buckets map[rollupKey]*rollupBucket, mergeCutoff, protectCutoff time.Time, deltaBuckets map[rollupKey]*rollupBucket, tx *sql.Tx) (int, error) {
+	if len(buckets) == 0 {
+		return 0, nil
 	}
-	if err != nil {
-		return nil, err
+	keys := make([]rollupKey, 0, len(buckets))
+	for k := range buckets {
+		keys = append(keys, k)
 	}
-	tagsJSON, err := rawJSONToString(tags)
-	if err != nil {
-		return nil, err
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].entityID != keys[j].entityID {
+			return keys[i].entityID < keys[j].entityID
+		}
+		if keys[i].tagsHash != keys[j].tagsHash {
+			return keys[i].tagsHash < keys[j].tagsHash
+		}
+		return keys[i].bucket < keys[j].bucket
+	})
+
+	stmt := ""
+	if !s.sqliteStorageV4 {
+		stmt = s.rollupUpsertSQL()
 	}
-	labelsJSON, err := rawJSONToString(labels)
-	if err != nil {
-		return nil, err
+	resNano := interval.Nanoseconds()
+	now := time.Now().UTC().UnixNano()
+	mergeCutoffNano := mergeCutoff.UnixNano()
+	deltaCutoffNano := protectCutoff.UnixNano()
+	written := 0
+
+	for _, k := range keys {
+		b := buckets[k]
+		tagsJSON := b.tagsJSON
+		if tagsJSON == "" {
+			tagsJSON = "{}"
+		}
+
+		// If mergeCutoff is set and this bucket is older than the cutoff,
+		// merge with existing data instead of replacing it.
+		if !mergeCutoff.IsZero() && k.bucket < mergeCutoffNano {
+			// Read existing row if it exists
+			existing, err := s.readRollupBucketTx(ctx, metricName, k.entityID, k.tagsHash, interval, k.bucket, tx)
+			if err != nil {
+				return 0, err
+			}
+			if existing != nil {
+				// Merge the new bucket into the existing one
+				existing.mergeStored(b)
+				b = existing
+			}
+		}
+		if !protectCutoff.IsZero() && k.bucket < deltaCutoffNano {
+			existing, err := s.readRollupBucketTx(ctx, metricName, k.entityID, k.tagsHash, interval, k.bucket, tx)
+			if err != nil {
+				return 0, err
+			}
+			if existing != nil {
+				if deltaBuckets == nil {
+					// Without delta tracking (raw is retained forever), the
+					// source tier is rebuilt from full raw data and can replace.
+				} else if delta := deltaBuckets[k]; delta != nil && delta.count > 0 {
+					existing.mergeStored(delta)
+					b = existing
+				} else {
+					continue
+				}
+			}
+		}
+
+		// Column order must match rollupColumns in dialect_rollup.go
+		var err error
+		if s.sqliteStorageV4 {
+			err = s.upsertSQLiteV8RollupValueTx(ctx, tx, metricName, k, tagsJSON, resNano, b, now)
+		} else {
+			_, err = tx.ExecContext(ctx, stmt,
+				metricName, k.entityID, k.tagsHash, tagsJSON, resNano, k.bucket,
+				b.count, b.sum, b.sumSq, b.min, b.max,
+				b.firstVal, b.firstTS, b.lastVal, b.lastTS,
+				b.digest.Encode(), now,
+			)
+		}
+		if err != nil {
+			return 0, err
+		}
+		written++
 	}
-	d, err := digestFromRollup(count, min, max, digest, s.cfg.RollupPolicy.compression())
-	if err != nil {
-		return nil, err
-	}
-	return &rollupBucket{count: count, sum: sum, sumSq: sumSq, min: min, max: max, firstVal: firstVal, firstTS: firstTS, lastVal: lastVal, lastTS: lastTS, digest: d, tagsHash: key.tagsHash, tagsJSON: tagsJSON, labelsHash: key.labelsHash, labelsJSON: labelsJSON}, nil
+	return written, nil
 }
 
-func (s *Store) scanRollupRows(ctx context.Context, q querier, metricName string, interval time.Duration) ([]storedRollup, error) {
-	return s.scanRollupRowsBetweenWith(ctx, q, metricName, "", nil, interval, -1<<62, 1<<62, true)
-}
-
-func (s *Store) enforceMetricRetentionTx(ctx context.Context, metricName string, now time.Time, tx *sql.Tx) error {
-	var retentionDays int
-	err := tx.QueryRowContext(ctx, fmt.Sprintf("SELECT retention_days FROM %s WHERE name = %s", s.tables.definitions, s.dialect.placeholder(1)), metricName).Scan(&retentionDays)
-	if err == sql.ErrNoRows {
-		return nil
-	}
-	if err != nil {
+// deleteRollupsBeforeTx deletes stored rollup rows within a transaction.
+func (s *Store) deleteRollupsBeforeTx(ctx context.Context, metricName string, interval time.Duration, before time.Time, tx *sql.Tx) error {
+	if s.sqliteStorageV4 {
+		beforeNano := before.UTC().UnixNano()
+		_, err := s.deleteSQLiteV4RollupsTx(ctx, tx, Query{MetricName: metricName}, []int64{interval.Nanoseconds()}, &beforeNano)
 		return err
 	}
-	if retentionDays == 0 {
-		return s.deleteRollupsForMetricTx(ctx, metricName, tx)
-	}
-	metricRetention := time.Duration(retentionDays) * 24 * time.Hour
-	policy := s.cfg.RollupPolicy.withMetricRetention(metricRetention)
-	retained := make(map[time.Duration]time.Duration, len(policy.Tiers))
-	for _, tier := range policy.Tiers {
-		retained[tier.Interval] = tier.Retention
-	}
-	for _, tier := range s.cfg.RollupPolicy.Tiers {
-		retention, keep := retained[tier.Interval]
-		if !keep {
-			if err := s.deleteRollupTierTx(ctx, metricName, tier.Interval, tx); err != nil {
-				return err
-			}
-			continue
-		}
-		if err := s.deleteRollupsBeforeTx(ctx, metricName, tier.Interval, now.Add(-retention).UnixMilli(), tx); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (s *Store) deleteRollupTierTx(ctx context.Context, metricName string, interval time.Duration, tx *sql.Tx) error {
-	sqlText := fmt.Sprintf(`DELETE FROM %s WHERE resolution_id IN (SELECT id FROM %s WHERE resolution_milli = %s) AND series_id IN (SELECT id FROM %s WHERE metric_name = %s)`,
-		s.tables.rollups, s.tables.resolutions, s.dialect.placeholder(1), s.tables.series, s.dialect.placeholder(2))
-	_, err := tx.ExecContext(ctx, sqlText, interval.Milliseconds(), metricName)
+	sqlText := fmt.Sprintf(
+		`DELETE FROM %s WHERE metric_name = %s AND resolution_nano = %s AND bucket_nano < %s`,
+		s.tables.rollups, s.dialect.placeholder(1), s.dialect.placeholder(2), s.dialect.placeholder(3),
+	)
+	_, err := tx.ExecContext(ctx, sqlText, metricName, interval.Nanoseconds(), before.UTC().UnixNano())
 	return err
 }
 
-func (s *Store) deleteRollupsBeforeTx(ctx context.Context, metricName string, interval time.Duration, beforeMilli int64, tx *sql.Tx) error {
-	sqlText := fmt.Sprintf(`DELETE FROM %s WHERE resolution_id IN (SELECT id FROM %s WHERE resolution_milli = %s) AND series_id IN (SELECT id FROM %s WHERE metric_name = %s) AND bucket_milli < %s`,
-		s.tables.rollups, s.tables.resolutions, s.dialect.placeholder(1), s.tables.series, s.dialect.placeholder(2), s.dialect.placeholder(3))
-	// Keep a bucket that straddles the cutoff because it can contain samples
-	// still inside retention. At most one extra bucket per series is retained.
-	beforeMilli = bucketStartMillis(beforeMilli, interval.Milliseconds())
-	_, err := tx.ExecContext(ctx, sqlText, interval.Milliseconds(), metricName, beforeMilli)
-	return err
-}
-
-func (s *Store) deleteRollupsForMetricTx(ctx context.Context, metricName string, tx *sql.Tx) error {
-	sqlText := fmt.Sprintf("DELETE FROM %s WHERE series_id IN (SELECT id FROM %s WHERE metric_name = %s)", s.tables.rollups, s.tables.series, s.dialect.placeholder(1))
-	_, err := tx.ExecContext(ctx, sqlText, metricName)
-	return err
-}
-
-func sortRollupKeys(keys []rollupKey) {
-	slices.SortFunc(keys, func(a, b rollupKey) int {
-		if c := cmp.Compare(a.bucket, b.bucket); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(a.entityID, b.entityID); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(a.tagsHash, b.tagsHash); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.labelsHash, b.labelsHash)
-	})
-}
-
-func bucketStartMillis(ts, size int64) int64 {
-	if size <= 0 {
-		return ts
+// DeleteBeforeTx deletes raw points before a cutoff within a transaction.
+func (s *Store) DeleteBeforeTx(ctx context.Context, metricName string, before time.Time, tx *sql.Tx) (int64, error) {
+	if s.sqliteStorageV4 {
+		beforeNano := before.UTC().UnixNano()
+		return s.deleteSQLiteV4PointsTx(ctx, tx, Query{MetricName: metricName}, &beforeNano)
 	}
-	q := ts / size
-	if ts < 0 && ts%size != 0 {
-		q--
-	}
-	return q * size
+	where := fmt.Sprintf(`metric_name = %s AND ts_nano < %s`, s.dialect.placeholder(1), s.dialect.placeholder(2))
+	return s.deleteRows(ctx, tx, s.tables.points, where, metricName, before.UTC().UnixNano())
 }
 
-func normalizeBucketMillis(bucket int64) int64 {
-	if bucket > 10_000_000_000_000 || bucket < -10_000_000_000_000 {
-		return bucket / int64(time.Millisecond)
+// floorDivNano floors ts to the start of its size-wide bucket, handling
+// negative timestamps (pre-epoch) toward negative infinity so buckets align
+// consistently. Mirrors alignTime but operates on raw nanos.
+//
+// floorDivNano 将 ts 向下对齐到 size 宽桶的起点，并把负时间戳（Unix epoch 前）
+// 朝负无穷取整，让桶保持一致对齐。它与 alignTime 逻辑一致，但直接操作纳秒值。
+func floorDivNano(ts, size int64) int64 {
+	rem := ((ts % size) + size) % size
+	return ts - rem
+}
+
+// readRollupBucketTx reads a single rollup bucket from a transaction.
+func (s *Store) readRollupBucketTx(ctx context.Context, metricName, entityID, tagsHash string, interval time.Duration, bucketNano int64, tx *sql.Tx) (*rollupBucket, error) {
+	if s.sqliteStorageV4 {
+		return s.readSQLiteV4RollupBucketTx(ctx, tx, metricName, entityID, tagsHash, interval.Nanoseconds(), bucketNano)
 	}
-	return bucket
+	sqlText := fmt.Sprintf(
+		`SELECT count, sum, sum_sq, min_val, max_val, first_val, first_ts, last_val, last_ts, digest, tags
+		 FROM %s WHERE metric_name = %s AND resolution_nano = %s AND entity_id = %s
+		 AND tags_hash = %s AND bucket_nano = %s`,
+		s.tables.rollups,
+		s.dialect.placeholder(1), s.dialect.placeholder(2), s.dialect.placeholder(3),
+		s.dialect.placeholder(4), s.dialect.placeholder(5),
+	)
+	row := tx.QueryRowContext(ctx, sqlText, metricName, interval.Nanoseconds(), entityID, tagsHash, bucketNano)
+
+	var count int64
+	var sum, sumSq, minV, maxV, firstV, lastV float64
+	var firstTS, lastTS int64
+	var digestBlob []byte
+	var rawTags any
+
+	err := row.Scan(&count, &sum, &sumSq, &minV, &maxV, &firstV, &firstTS, &lastV, &lastTS, &digestBlob, &rawTags)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	td, err := DecodeTDigest(digestBlob)
+	if err != nil {
+		return nil, err
+	}
+	tagsJSON, err := rawTagsToJSON(rawTags)
+	if err != nil {
+		return nil, err
+	}
+
+	return &rollupBucket{
+		count: count, sum: sum, sumSq: sumSq,
+		min: minV, max: maxV,
+		firstVal: firstV, firstTS: firstTS,
+		lastVal: lastV, lastTS: lastTS,
+		digest:   td,
+		tagsHash: tagsHash,
+		tagsJSON: tagsJSON,
+	}, nil
 }

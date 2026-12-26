@@ -7,7 +7,7 @@ import (
 	"strconv"
 
 	"github.com/gin-gonic/gin"
-	"github.com/komari-monitor/komari/web/api"
+	"github.com/nuomiiiii/lite/web/api"
 )
 
 const maxChunkRequestSize = ChunkSize + 1*1024*1024
@@ -18,15 +18,17 @@ type Result struct {
 }
 
 type Finalizer func(Session) (Result, error)
+type OwnerResolver func(*gin.Context) string
 
 type Handler struct {
-	Store      *Store
-	Finalizers map[Purpose]Finalizer
-	OnMerged   func(c *gin.Context, session Session, result Result)
+	Store        *Store
+	Finalizers   map[Purpose]Finalizer
+	MaxSizes     map[Purpose]int64
+	ResolveOwner OwnerResolver
 }
 
-func NewHandler(store *Store, finalizers map[Purpose]Finalizer) *Handler {
-	return &Handler{Store: store, Finalizers: finalizers}
+func NewHandler(store *Store, owner OwnerResolver, finalizers map[Purpose]Finalizer, maxSizes map[Purpose]int64) *Handler {
+	return &Handler{Store: store, ResolveOwner: owner, Finalizers: finalizers, MaxSizes: maxSizes}
 }
 
 func (h *Handler) Init(c *gin.Context) {
@@ -43,14 +45,18 @@ func (h *Handler) Init(c *gin.Context) {
 		api.RespondError(c, http.StatusBadRequest, "unsupported upload purpose")
 		return
 	}
-	session, err := h.Store.Init(request.Purpose, request.Filename, request.Size)
+	if request.Filename == "" {
+		request.Filename = string(request.Purpose) + ".zip"
+	}
+	session, err := h.Store.Init(h.owner(c), request.Purpose, request.Filename, request.Size, h.MaxSizes[request.Purpose])
 	if err != nil {
-		api.RespondError(c, http.StatusBadRequest, err.Error())
+		h.respondUploadError(c, err)
 		return
 	}
 	api.RespondSuccess(c, gin.H{
 		"upload_id":  session.ID,
 		"chunk_size": ChunkSize,
+		"chunks":     chunkCount(session.Metadata.Size),
 	})
 }
 
@@ -68,7 +74,7 @@ func (h *Handler) Chunk(c *gin.Context) {
 		return
 	}
 	defer chunk.Close()
-	if err := h.Store.SaveChunk(uploadID, index, chunk); err != nil {
+	if err := h.Store.SaveChunk(h.owner(c), uploadID, index, chunk); err != nil {
 		h.respondUploadError(c, err)
 		return
 	}
@@ -83,26 +89,17 @@ func (h *Handler) Merge(c *gin.Context) {
 		api.RespondError(c, http.StatusBadRequest, fmt.Sprintf("invalid request: %v", err))
 		return
 	}
-	session, err := h.Store.Merge(request.UploadID)
+	owner := h.owner(c)
+	result, err := h.Store.MergeAndFinalize(owner, request.UploadID, func(session Session) (Result, error) {
+		finalize, ok := h.Finalizers[session.Metadata.Purpose]
+		if !ok {
+			return Result{}, errors.New("unsupported upload purpose")
+		}
+		return finalize(session)
+	})
 	if err != nil {
-		_ = h.Store.Cancel(request.UploadID)
 		h.respondUploadError(c, err)
 		return
-	}
-	defer h.Store.Cancel(session.ID)
-
-	finalize, ok := h.Finalizers[session.Metadata.Purpose]
-	if !ok {
-		api.RespondError(c, http.StatusBadRequest, "unsupported upload purpose")
-		return
-	}
-	result, err := finalize(session)
-	if err != nil {
-		api.RespondError(c, http.StatusBadRequest, err.Error())
-		return
-	}
-	if h.OnMerged != nil {
-		h.OnMerged(c, session, result)
 	}
 	api.RespondSuccessMessage(c, result.Message, result.Data)
 }
@@ -115,17 +112,27 @@ func (h *Handler) Cancel(c *gin.Context) {
 		api.RespondError(c, http.StatusBadRequest, fmt.Sprintf("invalid request: %v", err))
 		return
 	}
-	if err := h.Store.Cancel(request.UploadID); err != nil {
-		api.RespondError(c, http.StatusBadRequest, err.Error())
+	if err := h.Store.Cancel(h.owner(c), request.UploadID); err != nil {
+		h.respondUploadError(c, err)
 		return
 	}
 	api.RespondSuccess(c, gin.H{})
 }
 
-func (h *Handler) respondUploadError(c *gin.Context, err error) {
-	if errors.Is(err, ErrNotFound) {
-		api.RespondError(c, http.StatusNotFound, "upload not found or expired")
-		return
+func (h *Handler) owner(c *gin.Context) string {
+	if h.ResolveOwner == nil {
+		return "default"
 	}
-	api.RespondError(c, http.StatusBadRequest, err.Error())
+	return h.ResolveOwner(c)
+}
+
+func (h *Handler) respondUploadError(c *gin.Context, err error) {
+	switch {
+	case errors.Is(err, ErrNotFound), errors.Is(err, ErrOwnerMismatch):
+		api.RespondError(c, http.StatusNotFound, ErrNotFound.Error())
+	case errors.Is(err, ErrTooManyUploads), errors.Is(err, ErrStorageLimit):
+		api.RespondError(c, http.StatusConflict, err.Error())
+	default:
+		api.RespondError(c, http.StatusBadRequest, err.Error())
+	}
 }

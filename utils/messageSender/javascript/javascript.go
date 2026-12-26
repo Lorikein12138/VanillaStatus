@@ -1,109 +1,188 @@
 package javascript
 
 import (
-	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
-	"strings"
 	"sync"
 	"time"
 
-	"github.com/komari-monitor/komari/pkg/jsruntime"
-	"github.com/komari-monitor/komari/utils/messageSender"
-	"github.com/komari-monitor/komari/utils/messageSender/outboundhttp"
+	"github.com/dop251/goja"
+	"github.com/dop251/goja_nodejs/require"
+	"github.com/nuomiiiii/lite/utils/messageSender/factory"
 )
 
-// DataDir confines notification scripts' filesystem and local module access.
-var DataDir = "./data/notification/javascript"
-
-// ChannelID is also the key of existing JavaScript configurations in the database.
-const ChannelID = "Javascript"
-
-const executionTimeout = 30 * time.Second
+// scriptTimeout bounds one send. httpTimeout is shorter so a slow request
+// fails inside the script instead of racing the outer deadline.
+var (
+	scriptTimeout = 30 * time.Second
+	httpTimeout   = 20 * time.Second
+)
 
 type JavaScriptSender struct {
-	mu      sync.Mutex
-	script  string
-	runtime *jsruntime.Runtime
+	Addition
+	sendMu      sync.Mutex
+	mu          sync.Mutex
+	vm          *goja.Runtime
+	noopProgram *goja.Program
+	gen         uint64
 }
 
-func (j *JavaScriptSender) Send(ctx context.Context, notification messageSender.Notification, config map[string]any) error {
-	var addition Addition
-	if err := messageSender.DecodeConfiguration(config, &addition); err != nil {
-		return err
-	}
+func (j *JavaScriptSender) GetName() string {
+	return "Javascript"
+}
+
+func (j *JavaScriptSender) GetConfiguration() factory.Configuration {
+	return &j.Addition
+}
+
+func (j *JavaScriptSender) Init() error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := j.ensureRuntime(addition.Script); err != nil {
-		return err
-	}
-	if !j.runtime.HasFunction("sendEvent") {
-		return j.runtime.Call("sendMessage", notification.Message, notification.Title)
-	}
-
-	// Preserve the event's JSON field names and nested payloads for legacy scripts.
-	raw, err := json.Marshal(notification.Event)
-	if err != nil {
-		return fmt.Errorf("marshal notification event: %w", err)
-	}
-	var event map[string]any
-	if err := json.Unmarshal(raw, &event); err != nil {
-		return fmt.Errorf("decode notification event: %w", err)
-	}
-	return j.runtime.Call("sendEvent", event)
+	return j.initLocked()
 }
 
-func (j *JavaScriptSender) ensureRuntime(script string) error {
-	if j.runtime != nil && j.script == script {
-		return nil
+func (j *JavaScriptSender) initLocked() error {
+	if j.Addition.Script == "" {
+		return errors.New("JavaScript script is empty")
 	}
-	j.closeRuntime()
-	if strings.TrimSpace(script) == "" {
-		return errors.New("JavaScript notification script is not configured")
+
+	// 创建 JavaScript 运行时
+	j.vm = goja.New()
+
+	// 预编译一个 no-op 程序,用于驱动微任务队列
+	prog, errc := goja.Compile("noop.js", "void 0", false)
+	if errc == nil {
+		j.noopProgram = prog
 	}
-	if err := os.MkdirAll(DataDir, 0755); err != nil {
-		return fmt.Errorf("create JavaScript notification directory: %w", err)
+
+	// 设置 require 支持
+	new(require.Registry).Enable(j.vm)
+
+	// 注入全局对象和函数
+	j.setupGlobals()
+
+	// 加载用户脚本
+	_, err := j.vm.RunString(j.Addition.Script)
+	if err != nil {
+		j.vm = nil
+		return fmt.Errorf("failed to load JavaScript script: %v", err)
 	}
-	runtime, err := jsruntime.New(script, jsruntime.Options{
-		BaseDir:    DataDir,
-		NodeJS:     true,
-		Timeout:    executionTimeout,
-		HTTPClient: outboundhttp.NewClient(executionTimeout),
+
+	// 验证 sendMessage 函数是否存在
+	sendMessage := j.vm.Get("sendMessage")
+	if sendMessage == nil || goja.IsUndefined(sendMessage) {
+		j.vm = nil
+		return errors.New("sendMessage function not defined in script")
+	}
+
+	// 验证是否可调用
+	if _, ok := goja.AssertFunction(sendMessage); !ok {
+		j.vm = nil
+		return errors.New("sendMessage is not a function")
+	}
+
+	// sendEvent 函数是可选的,不强制要求存在
+
+	return nil
+}
+
+func (j *JavaScriptSender) Destroy() error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	j.abandonLocked()
+	return nil
+}
+
+func (j *JavaScriptSender) abandonLocked() {
+	j.gen++
+	j.vm = nil
+	j.noopProgram = nil
+}
+
+func (j *JavaScriptSender) enqueue(gen uint64, fn func()) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.vm == nil || j.gen != gen {
+		return
+	}
+	fn()
+}
+
+// runMicrotasks 安全地推动 goja 的微任务队列(例如 Promise 回调)
+func (j *JavaScriptSender) runMicrotasks() {
+	if j.vm == nil {
+		return
+	}
+	if j.noopProgram != nil {
+		_, _ = j.vm.RunProgram(j.noopProgram)
+		return
+	}
+	// 兜底: 直接运行一段 no-op 代码
+	_, _ = j.vm.RunString("void 0")
+}
+
+func (j *JavaScriptSender) setupGlobals() {
+	// 注入 console.log
+	console := j.vm.NewObject()
+	console.Set("log", func(call goja.FunctionCall) goja.Value {
+		var args []interface{}
+		for _, arg := range call.Arguments {
+			args = append(args, arg.Export())
+		}
+		fmt.Println(args...)
+		return goja.Undefined()
 	})
-	if err != nil {
-		return err
-	}
-	if !runtime.HasFunction("sendMessage") {
-		runtime.Close()
-		return errors.New("sendMessage function not defined or not callable in script")
-	}
-	j.script = script
-	j.runtime = runtime
-	return nil
+	console.Set("error", func(call goja.FunctionCall) goja.Value {
+		fmt.Print("Error: ")
+		for i, arg := range call.Arguments {
+			if i > 0 {
+				fmt.Print(" ")
+			}
+			fmt.Print(arg.Export())
+		}
+		fmt.Println()
+		return goja.Undefined()
+	})
+	j.vm.Set("console", console)
+
+	// 注入 fetch API
+	j.vm.Set("fetch", j.createFetchFunction())
+
+	// 注入 XMLHttpRequest (xhr)
+	j.vm.Set("XMLHttpRequest", j.createXHRConstructor())
+
+	// 注入 setTimeout
+	j.vm.Set("setTimeout", func(call goja.FunctionCall) goja.Value {
+		callback := call.Argument(0)
+		delay := call.Argument(1).ToInteger()
+		if delay < 0 {
+			delay = 0
+		}
+		gen := j.gen
+		go func() {
+			time.Sleep(time.Duration(delay) * time.Millisecond)
+			j.enqueue(gen, func() {
+				if fn, ok := goja.AssertFunction(callback); ok {
+					_, _ = fn(goja.Undefined())
+				}
+			})
+		}()
+		return goja.Undefined()
+	})
+
+	// 注入 Promise 构造函数
+	j.vm.RunString(`
+		if (typeof Promise === 'undefined') {
+			// Promise polyfill 会由 goja 自动提供
+		}
+	`)
 }
 
-func (j *JavaScriptSender) closeRuntime() {
-	if j.runtime != nil {
-		j.runtime.Close()
-		j.runtime = nil
-	}
-	j.script = ""
+func init() {
+	factory.RegisterMessageSender(func() factory.IMessageSender {
+		return &JavaScriptSender{}
+	})
 }
 
-func (j *JavaScriptSender) Unload() error {
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	j.closeRuntime()
-	return nil
-}
-
-func Register() error {
-	return messageSender.RegisterNotificationChannel(ChannelID, messageSender.ManagedConfiguration("JavaScript", Addition{}), &JavaScriptSender{})
-}
-
-var _ messageSender.NotificationChannel = (*JavaScriptSender)(nil)
+// 确保实现了 IMessageSender 接口
+var _ factory.IMessageSender = (*JavaScriptSender)(nil)

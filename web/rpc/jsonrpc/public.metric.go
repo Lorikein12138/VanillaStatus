@@ -2,7 +2,6 @@ package jsonrpc
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -10,11 +9,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/komari-monitor/komari/database/models"
-	"github.com/komari-monitor/komari/internal/metricstore"
-	"github.com/komari-monitor/komari/internal/visibility"
-	"github.com/komari-monitor/komari/pkg/metric"
-	"github.com/komari-monitor/komari/pkg/rpc"
+	"github.com/nuomiiiii/lite/database/clients"
+	"github.com/nuomiiiii/lite/database/metricstore"
+	"github.com/nuomiiiii/lite/database/models"
+	"github.com/nuomiiiii/lite/database/tasks"
+	"github.com/nuomiiiii/lite/pkg/metric"
+	"github.com/nuomiiiii/lite/pkg/rpc"
 )
 
 const defaultMetricQueryPoints = 500
@@ -41,25 +41,31 @@ type publicMetricQueryParams struct {
 
 	Tags map[string]string `json:"tags"`
 
-	FillEmpty *bool `json:"fill_empty"`
+	Downsample               *bool           `json:"downsample"`
+	ServerDownsample         *bool           `json:"server_downsample"`
+	DownsampleByMetric       map[string]bool `json:"downsample_by_metric"`
+	ServerDownsampleByMetric map[string]bool `json:"server_downsample_by_metric"`
+	FillEmpty                *bool           `json:"fill_empty"`
 
 	MaxPoints         int            `json:"max_points"`
+	DownsamplePoints  int            `json:"downsample_points"`
 	MaxPointsByMetric map[string]int `json:"max_points_by_metric"`
 	PointsByMetric    map[string]int `json:"points_by_metric"`
 
-	Aggregation         string            `json:"aggregation"`
-	Algorithm           string            `json:"algorithm"`
-	AggregationByMetric map[string]string `json:"aggregation_by_metric"`
-	AlgorithmByMetric   map[string]string `json:"algorithm_by_metric"`
+	Aggregation                 string            `json:"aggregation"`
+	DownsampleAlgorithm         string            `json:"downsample_algorithm"`
+	Algorithm                   string            `json:"algorithm"`
+	AggregationByMetric         map[string]string `json:"aggregation_by_metric"`
+	DownsampleAlgorithmByMetric map[string]string `json:"downsample_algorithm_by_metric"`
+	AlgorithmByMetric           map[string]string `json:"algorithm_by_metric"`
 }
 
 type publicMetricPoint struct {
-	entityID string
-	Time     time.Time         `json:"time"`
-	Value    *float64          `json:"value"`
-	Count    int               `json:"count,omitempty"`
-	Tags     map[string]string `json:"tags,omitempty"`
-	Labels   map[string]string `json:"labels,omitempty"`
+	Time   time.Time         `json:"time"`
+	Value  *float64          `json:"value"`
+	Count  int               `json:"count,omitempty"`
+	Tags   map[string]string `json:"tags,omitempty"`
+	Labels map[string]string `json:"labels,omitempty"`
 }
 
 type publicMetricSeries struct {
@@ -92,7 +98,8 @@ type publicPingMetricStatsParams struct {
 	EndTime   *time.Time `json:"end_time"`
 	Hours     float64    `json:"hours"`
 
-	MaxPoints int `json:"max_points"`
+	MaxPoints        int `json:"max_points"`
+	DownsamplePoints int `json:"downsample_points"`
 }
 
 type publicPingMetricTaskStats struct {
@@ -125,10 +132,6 @@ type publicPingMetricStatsResponse struct {
 }
 
 func publicListMetricDefinitions(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
-	view, rpcErr := monitoringView(ctx)
-	if rpcErr != nil {
-		return nil, rpcErr
-	}
 	store := metricstore.GetStore()
 	if store == nil {
 		return nil, rpc.MakeError(rpc.InternalError, "metric store not initialized", nil)
@@ -139,12 +142,6 @@ func publicListMetricDefinitions(ctx context.Context, _ *rpc.JsonRpcRequest) (an
 	}
 	out := make([]metricDefinitionResponse, 0, len(defs))
 	for _, def := range defs {
-		if !view.metricAllowed(def.Name) {
-			continue
-		}
-		if !view.Admin {
-			def.Metadata = nil
-		}
 		out = append(out, metricDefinitionResponse{
 			Name:          def.Name,
 			Description:   metricDescriptionValue(def.Description),
@@ -170,269 +167,173 @@ func publicQueryMetrics(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc
 		return nil, rpc.MakeError(rpc.InvalidParams, "metric_keys is required", nil)
 	}
 
-	queryNow := time.Now().UTC()
-	end := metricQueryTimeOrDefault(firstMetricQueryTime(params.End, params.EndTime), queryNow)
+	end := metricQueryTimeOrDefault(firstMetricQueryTime(params.End, params.EndTime), time.Now().UTC())
 	startFallback := end.Add(-metricQueryHours(params.Hours))
 	start := metricQueryTimeOrDefault(firstMetricQueryTime(params.Start, params.StartTime), startFallback)
 	if !end.After(start) {
 		return nil, rpc.MakeError(rpc.InvalidParams, "end must be after start", nil)
 	}
 
-	view, rpcErr := monitoringView(ctx)
-	if rpcErr != nil {
-		return nil, rpcErr
-	}
-	requestedEntityIDs := normalizeStringList(params.EntityIDs, []string{params.EntityID})
-	entityIDs, rpcErr := view.metricEntityIDs(requestedEntityIDs)
+	entityIDs, rpcErr := publicMetricEntityIDs(ctx, normalizeStringList(params.EntityIDs, []string{params.EntityID}))
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
 
-	series := make([]publicMetricSeries, 0)
-	result := func() map[string]any {
-		return map[string]any{
-			"start": start.UTC(), "end": end.UTC(), "server_downsample_default": true,
-			"default_points": defaultMetricQueryPoints, "series": series, "count": len(series),
-		}
+	downsample := true
+	if params.Downsample != nil {
+		downsample = *params.Downsample
 	}
-	if len(entityIDs) == 0 {
-		return result(), nil
-	}
-	var pingTasks map[string]models.PingTask
-	ordinaryKeys := make([]string, 0, len(metricKeys))
-	for _, key := range metricKeys {
-		if !view.metricAllowed(key) || !view.allowsMetricTags(key, params.Tags) {
-			continue
-		}
-		if !view.Admin && (key == metricstore.MetricPingLatency || key == metricstore.MetricPingLoss) {
-			if pingTasks == nil {
-				pingTasks, rpcErr = view.metricPingTasks()
-				if rpcErr != nil {
-					return nil, rpcErr
-				}
-			}
-			if key == metricstore.MetricPingLatency && !view.Allows("loss") {
-				items, err := view.latencyOnlySeries(ctx, entityIDs, pingTasks, params, start, end)
-				if err != nil {
-					return nil, err
-				}
-				series = append(series, items...)
-				continue
-			}
-		}
-		ordinaryKeys = append(ordinaryKeys, key)
-	}
-	if len(ordinaryKeys) == 0 {
-		return result(), nil
+	if params.ServerDownsample != nil {
+		downsample = *params.ServerDownsample
 	}
 
 	store := metricstore.GetStore()
 	if store == nil {
 		return nil, rpc.MakeError(rpc.InternalError, "metric store not initialized", nil)
 	}
-
-	type metricLoadSpec struct {
-		metricKey string
-		algorithm metric.Aggregation
-		maxPoints int
-		interval  time.Duration
+	defs, err := store.ListMetrics(ctx)
+	if err != nil {
+		return nil, rpc.MakeError(rpc.InternalError, "Failed to list metric definitions: "+err.Error(), nil)
 	}
-	loadSpecs := make([]metricLoadSpec, 0, len(ordinaryKeys))
-	for _, metricKey := range ordinaryKeys {
+	defMap := make(map[string]metric.Definition, len(defs))
+	for _, def := range defs {
+		defMap[def.Name] = def
+	}
+	pingTaskMap := map[string]models.PingTask{}
+	for _, metricKey := range metricKeys {
+		if !isPingMetricKey(metricKey) {
+			continue
+		}
+		pingTaskList, err := tasks.GetAllPingTasks()
+		if err != nil {
+			return nil, rpc.MakeError(rpc.InternalError, "Failed to fetch ping tasks: "+err.Error(), nil)
+		}
+		pingTaskMap = pingTasksByStringID(pingTaskList)
+		break
+	}
+
+	type publicMetricBatchPlan struct {
+		item          publicMetricSeries
+		metricKey     string
+		downsampled   bool
+		aggregateSlot int
+		rawSlot       int
+	}
+	now := time.Now().UTC()
+	plans := make([]publicMetricBatchPlan, 0, len(metricKeys)*maxInt(1, len(entityIDs)))
+	aggregateQueries := make([]metric.AggregateQuery, 0, len(plans))
+	rawQueries := make([]metric.Query, 0, len(plans))
+	for _, metricKey := range metricKeys {
+		def, ok := defMap[metricKey]
+		if !ok {
+			return nil, rpc.MakeError(rpc.InvalidParams, "unknown metric key: "+metricKey, nil)
+		}
 		maxPoints, err := resolveMetricMaxPoints(metricKey, params)
 		if err != nil {
 			return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
 		}
-		loadSpecs = append(loadSpecs, metricLoadSpec{
-			metricKey: metricKey,
-			algorithm: resolveMetricAggregation(metricKey, params),
-			maxPoints: maxPoints,
-		})
-	}
+		metricDownsample := resolveMetricDownsample(metricKey, params)
+		algorithm := resolveMetricAggregation(metricKey, params)
+		metricFillEmpty := resolveMetricFillEmpty(params)
 
-	metricFillEmpty := resolveMetricFillEmpty(params)
-	querySpecs := make([]metricstore.MetricSpec, 0, len(loadSpecs))
-	for _, spec := range loadSpecs {
-		querySpecs = append(querySpecs, metricstore.MetricSpec{Name: spec.metricKey, Aggregations: []metric.Aggregation{spec.algorithm}, MaxPoints: spec.maxPoints})
-	}
-	projection := metricstore.ProjectionFull
-	if metricFillEmpty {
-		// This branch consumes Filled only; do not retain a second source view.
-		projection = metricstore.ProjectionChart
-	}
-	loaded, err := metricstore.QueryMetrics(ctx, metricstore.MetricsQuery{
-		Projection: projection,
-		Store:      store, Mode: metricstore.QuerySeries, Source: metricstore.SourceAuto,
-		Entities: metricstore.EntityScope{IDs: entityIDs}, Specs: querySpecs,
-		Start: start, End: end, Tags: params.Tags, Order: metric.OrderAsc,
-		Grouping: metricstore.GroupSeries, Rounding: metricstore.RoundCeil,
-		Fill: metricstore.FillPolicy{Gaps: metricFillEmpty, PingNegativeAsNull: metricFillEmpty}, AllowMissing: true, Now: queryNow,
-	})
-	if err != nil {
-		return nil, metricQueryRPCError(err)
-	}
-	definitions, rawValues, rollupValues := loaded.Definitions, loaded.Raw, loaded.Values
-	useRaw := loaded.IsRaw
-	for i := range loadSpecs {
-		if _, ok := definitions[loadSpecs[i].metricKey]; !ok {
-			return nil, rpc.MakeError(rpc.InvalidParams, "unknown metric key: "+loadSpecs[i].metricKey, nil)
-		}
-		loadSpecs[i].interval = loaded.Intervals[loadSpecs[i].metricKey]
-	}
-
-	filledByMetric := make(map[string][]metricstore.MetricSeries)
-	for _, filled := range loaded.Filled {
-		filledByMetric[filled.MetricName] = append(filledByMetric[filled.MetricName], filled)
-	}
-	for _, spec := range loadSpecs {
-		def := definitions[spec.metricKey]
-		item := publicMetricSeries{
-			MetricKey:     spec.metricKey,
-			Type:          string(def.Type),
-			Unit:          def.Unit,
-			RetentionDays: def.RetentionDays,
-			Tags:          params.Tags,
-			FillEmpty:     metricFillEmpty,
-			MaxPoints:     spec.maxPoints,
-			Downsampled:   !useRaw,
-		}
-		if !useRaw {
-			item.DownsampleAlgorithm = string(spec.algorithm)
-			item.IntervalSeconds = spec.interval.Seconds()
-		}
-		if !metricFillEmpty && useRaw {
-			points := rawValues[spec.metricKey]
-			item.Points = make([]publicMetricPoint, 0, len(points))
-			for _, point := range points {
-				item.Points = append(item.Points, publicMetricPoint{
-					entityID: point.EntityID,
-					Time:     point.Timestamp.UTC(),
-					Value:    publicMetricValue(point.Value),
-					Count:    1,
-					Tags:     point.Tags,
-					Labels:   point.Labels,
-				})
-			}
-		} else if !metricFillEmpty {
-			points := rollupValues[spec.metricKey][spec.algorithm]
-			item.Points = make([]publicMetricPoint, 0, len(points))
-			for _, point := range points {
-				item.Points = append(item.Points, publicMetricPoint{
-					entityID: point.EntityID,
-					Time:     point.Bucket.UTC(),
-					Value:    publicMetricValue(point.Value),
-					Count:    point.Count,
-					Tags:     point.Tags,
-				})
-			}
-		}
-
-		byEntity := make(map[string][]publicMetricSeries, len(entityIDs))
-		if metricFillEmpty {
-			for _, filled := range filledByMetric[spec.metricKey] {
-				if !useRaw && filled.Aggregation != spec.algorithm {
-					continue
-				}
-				split := publicMetricSeriesFromCore(item, filled)
-				byEntity[split.EntityID] = append(byEntity[split.EntityID], split)
-			}
-		} else {
-			for _, split := range splitPublicMetricSeries(item) {
-				if split.EntityID != "" {
-					byEntity[split.EntityID] = append(byEntity[split.EntityID], split)
-				}
-			}
+		interval := time.Duration(0)
+		if metricDownsample {
+			interval = metricDownsampleInterval(end.Sub(start), maxPoints)
+			interval = store.CompatibleSeriesIntervalForMetric(ctx, metricKey, start, now, interval)
 		}
 		for _, entityID := range entityIDs {
-			entitySeries := byEntity[entityID]
-			if len(entitySeries) == 0 {
-				empty := item
-				empty.EntityID = entityID
-				empty.Count = 0
-				empty.Points = nil
-				if metricFillEmpty {
-					empty = adaptiveFillPublicMetricSeries(empty, start, end)
-				}
-				entitySeries = []publicMetricSeries{empty}
+			query := metric.Query{
+				MetricName: metricKey,
+				EntityID:   entityID,
+				Start:      start,
+				End:        end,
+				Tags:       params.Tags,
+				Order:      metric.OrderAsc,
 			}
-			for _, split := range entitySeries {
-				if !view.Admin {
-					if split.MetricKey == metricstore.MetricPingLatency || split.MetricKey == metricstore.MetricPingLoss {
-						if task, ok := pingTasks[split.Tags["task_id"]]; !ok || !task.AppliesToClient(entityID) {
-							continue
-						}
-					}
-					split.Tags = view.publicMetricTags(split.MetricKey, split.Tags)
-					for i := range split.Points {
-						split.Points[i].Tags = view.publicMetricTags(split.MetricKey, split.Points[i].Tags)
-						split.Points[i].Labels = nil
-					}
-				}
-				series = append(series, split)
+			plan := publicMetricBatchPlan{
+				metricKey:   metricKey,
+				downsampled: metricDownsample,
+				item: publicMetricSeries{
+					MetricKey:     metricKey,
+					EntityID:      entityID,
+					Type:          string(def.Type),
+					Unit:          def.Unit,
+					RetentionDays: def.RetentionDays,
+					Tags:          params.Tags,
+					Downsampled:   metricDownsample,
+					FillEmpty:     metricFillEmpty,
+					MaxPoints:     maxPoints,
+				},
+				aggregateSlot: -1,
+				rawSlot:       -1,
 			}
+			if metricDownsample {
+				plan.item.DownsampleAlgorithm = string(algorithm)
+				plan.item.IntervalSeconds = interval.Seconds()
+				plan.aggregateSlot = len(aggregateQueries)
+				aggregateQueries = append(aggregateQueries, metric.AggregateQuery{
+					Query:          query,
+					Aggregation:    algorithm,
+					Interval:       interval,
+					PreserveSeries: true,
+				})
+			} else {
+				plan.rawSlot = len(rawQueries)
+				rawQueries = append(rawQueries, query)
+			}
+			plans = append(plans, plan)
 		}
 	}
 
-	return result(), nil
-}
-
-// metricQueryRPCError keeps invalid requests separate from storage/cancellation failures.
-func metricQueryRPCError(err error) *rpc.JsonRpcError {
-	code := rpc.InternalError
-	if errors.Is(err, metric.ErrInvalidArgument) || errors.Is(err, metric.ErrNotFound) {
-		code = rpc.InvalidParams
-	}
-	return rpc.MakeError(code, "Failed to query metrics: "+err.Error(), nil)
-}
-
-type publicMetricPointResult struct {
-	points      []publicMetricPoint
-	downsampled bool
-	interval    time.Duration
-}
-
-func loadPublicMetricPoints(
-	ctx context.Context,
-	store *metric.Store,
-	query metric.Query,
-	algorithm metric.Aggregation,
-	maxPoints int,
-	fillEmpty bool,
-	now time.Time,
-) (publicMetricPointResult, error) {
-	if maxPoints <= 0 {
-		maxPoints = defaultMetricQueryPoints
-	}
-	loaded, err := metricstore.QueryMetrics(ctx, metricstore.MetricsQuery{
-		Store: store, Mode: metricstore.QuerySeries, Source: metricstore.SourceAuto,
-		Entities: metricstore.EntityScope{IDs: []string{query.EntityID}},
-		Specs:    []metricstore.MetricSpec{{Name: query.MetricName, Aggregations: []metric.Aggregation{algorithm}, MaxPoints: maxPoints}},
-		Start:    query.Start, End: query.End, Tags: query.Tags, Order: query.Order,
-		Grouping: metricstore.GroupSeries, Rounding: metricstore.RoundCeil,
-		Fill: metricstore.FillPolicy{PingNegativeAsNull: fillEmpty}, Now: now,
-	})
+	aggregateResults, err := store.SeriesBatch(ctx, aggregateQueries, now)
 	if err != nil {
-		return publicMetricPointResult{}, err
+		return nil, rpc.MakeError(rpc.InvalidParams, "Failed to query metrics: "+err.Error(), nil)
 	}
-	result := publicMetricPointResult{points: []publicMetricPoint{}, downsampled: !loaded.IsRaw, interval: loaded.Intervals[query.MetricName]}
-	if fillEmpty {
-		for _, series := range loaded.Filled {
-			result.points = append(result.points, publicMetricSeriesFromCore(publicMetricSeries{}, series).Points...)
+	rawResults, err := store.QueryBatch(ctx, rawQueries)
+	if err != nil {
+		return nil, rpc.MakeError(rpc.InvalidParams, "Failed to query metrics: "+err.Error(), nil)
+	}
+	series := make([]publicMetricSeries, 0, len(plans))
+	for _, plan := range plans {
+		item := plan.item
+		if plan.downsampled {
+			points := aggregateResults[plan.aggregateSlot]
+			item.Points = make([]publicMetricPoint, 0, len(points))
+			for _, point := range points {
+				item.Points = append(item.Points, publicMetricPoint{
+					Time: point.Bucket.UTC(), Value: publicRawMetricValue(point.MetricName, point.Value, item.FillEmpty),
+					Count: point.Count, Tags: point.Tags,
+				})
+			}
+		} else {
+			points := rawResults[plan.rawSlot]
+			item.Points = make([]publicMetricPoint, 0, len(points))
+			for _, point := range points {
+				item.Points = append(item.Points, publicMetricPoint{
+					Time: point.Timestamp.UTC(), Value: publicRawMetricValue(plan.metricKey, point.Value, item.FillEmpty),
+					Tags: point.Tags, Labels: point.Labels,
+				})
+			}
 		}
-	} else if loaded.IsRaw {
-		for _, point := range loaded.Raw[query.MetricName] {
-			result.points = append(result.points, publicMetricPoint{entityID: point.EntityID, Time: point.Timestamp.UTC(), Value: publicMetricValue(point.Value), Count: 1, Tags: point.Tags, Labels: point.Labels})
-		}
-	} else {
-		for _, point := range loaded.Values[query.MetricName][algorithm] {
-			result.points = append(result.points, publicMetricPoint{entityID: point.EntityID, Time: point.Bucket.UTC(), Value: publicMetricValue(point.Value), Count: point.Count, Tags: point.Tags})
+		for _, split := range splitPublicMetricSeries(item) {
+			if !pingMetricSeriesMatchesCurrentAssignment(split, pingTaskMap) {
+				continue
+			}
+			if item.FillEmpty {
+				split = adaptiveFillPublicMetricSeries(split, start, end)
+			}
+			series = append(series, split)
 		}
 	}
-	return result, nil
-}
 
-func publicMetricUsesRawWindow(start, end, now time.Time) bool {
-	return metricstore.UsesRawWindow(start, end, now)
+	return map[string]any{
+		"start":                     start.UTC(),
+		"end":                       end.UTC(),
+		"server_downsample_default": downsample,
+		"default_points":            defaultMetricQueryPoints,
+		"series":                    series,
+		"count":                     len(series),
+	}, nil
 }
 
 func publicGetPingMetricStats(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
@@ -448,16 +349,12 @@ func publicGetPingMetricStats(ctx context.Context, req *rpc.JsonRpcRequest) (any
 		return nil, rpc.MakeError(rpc.InvalidParams, "end must be after start", nil)
 	}
 
-	view, rpcErr := monitoringView(ctx)
-	if rpcErr != nil {
-		return nil, rpcErr
-	}
 	requestedEntities := normalizeStringList(params.EntityIDs, []string{firstNonEmpty(params.EntityID, params.UUID)})
-	entityIDs, rpcErr := view.metricEntityIDs(requestedEntities)
+	entityIDs, rpcErr := publicMetricEntityIDs(ctx, requestedEntities)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
-	if len(entityIDs) == 0 || !view.AllowsAny("latency", "loss") {
+	if len(entityIDs) == 0 {
 		return publicPingMetricStatsResponse{
 			Start: start.UTC(),
 			End:   end.UTC(),
@@ -471,38 +368,52 @@ func publicGetPingMetricStats(ctx context.Context, req *rpc.JsonRpcRequest) (any
 		return nil, rpc.MakeError(rpc.InternalError, "metric store not initialized", nil)
 	}
 
-	taskMap, rpcErr := view.metricPingTasks()
-	if rpcErr != nil {
-		return nil, rpcErr
+	taskList, err := tasks.GetAllPingTasks()
+	if err != nil {
+		return nil, rpc.MakeError(rpc.InternalError, "Failed to fetch ping tasks: "+err.Error(), nil)
 	}
+	taskMap := pingTasksByStringID(taskList)
 	taskFilter := normalizePingMetricTaskIDs(params.TaskID, params.TaskIDs)
-	if !view.Allows("latency") || !view.Allows("loss") {
-		stats, err := view.singlePingMetricStats(ctx, entityIDs, taskMap, taskFilter, start, end)
-		if err != nil {
-			return nil, rpc.MakeError(rpc.InternalError, "Failed to query ping stats: "+err.Error(), nil)
-		}
-		return visibility.Object{"start": start.UTC(), "end": end.UTC(), "stats": stats, "count": len(stats)}, nil
-	}
 
 	maxPoints := params.MaxPoints
+	if maxPoints == 0 {
+		maxPoints = params.DownsamplePoints
+	}
 	if maxPoints <= 0 {
 		maxPoints = defaultMetricQueryPoints
 	}
 	now := time.Now().UTC()
-	groupsByEntity, interval, err := loadPublicPingMetricAggregateGroups(ctx, store, entityIDs, start, end, maxPoints, now)
+	interval := metricDownsampleInterval(end.Sub(start), maxPoints)
+	interval = store.CompatibleSeriesIntervalForMetric(ctx, metricstore.MetricPingLatency, start, now, interval)
+
+	queries := make([]metric.AggregateQuery, 0, len(entityIDs))
+	for _, entityID := range entityIDs {
+		queries = append(queries, metric.AggregateQuery{
+			Query: metric.Query{
+				MetricName: metricstore.MetricPingLatency,
+				EntityID:   entityID,
+				Start:      start,
+				End:        end,
+				Order:      metric.OrderAsc,
+			},
+			Interval:       interval,
+			PreserveSeries: true,
+		})
+	}
+	summaries, err := store.PingSeriesSummaryBatch(ctx, queries, now)
 	if err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to query ping stats: "+err.Error(), nil)
 	}
 	stats := make([]publicPingMetricTaskStats, 0)
-	for _, entityID := range entityIDs {
-		for _, stat := range publicPingStatsFromAggregateGroups(entityID, groupsByEntity[entityID], taskMap, taskFilter) {
-			if !view.Admin {
-				if task, ok := taskMap[stat.TaskID]; !ok || !task.AppliesToClient(entityID) {
-					continue
-				}
-			}
-			stats = append(stats, stat)
+	for index, entityID := range entityIDs {
+		groups := publicPingMetricGroupsFromSummary(summaries[index])
+		window, err := store.PingTaskDistributions(ctx, entityID, start, end, now)
+		if err != nil {
+			return nil, rpc.MakeError(rpc.InternalError, "Failed to query ping stats: "+err.Error(), nil)
 		}
+		groups.Window = window
+		entityStats := publicPingStatsFromAggregateGroups(entityID, groups, taskMap, taskFilter)
+		stats = append(stats, entityStats...)
 	}
 
 	sort.Slice(stats, func(i, j int) bool {
@@ -538,9 +449,6 @@ func splitPublicMetricSeries(base publicMetricSeries) []publicMetricSeries {
 	order := make([]string, 0)
 	for _, point := range base.Points {
 		entityID := base.EntityID
-		if point.entityID != "" {
-			entityID = point.entityID
-		}
 		tags := point.Tags
 		point.Tags = tags
 		tagsKey := publicMetricTagsKey(tags)
@@ -585,23 +493,59 @@ func splitPublicMetricSeries(base publicMetricSeries) []publicMetricSeries {
 // is inferred per metric/entity/tag series, so sparse periodic data does not
 // expand into hundreds of artificial empty buckets.
 func adaptiveFillPublicMetricSeries(series publicMetricSeries, start, end time.Time) publicMetricSeries {
-	core := metricstore.MetricSeries{MetricName: series.MetricKey, EntityID: series.EntityID, Tags: series.Tags, Interval: time.Duration(series.IntervalSeconds * float64(time.Second))}
-	for _, point := range series.Points {
-		core.Points = append(core.Points, metricstore.MetricValue{Time: point.Time, Value: point.Value, Count: point.Count, Tags: point.Tags, Labels: point.Labels})
+	pointTimes := make([]time.Time, len(series.Points))
+	deltas := make([]time.Duration, 0, len(series.Points))
+	for i, point := range series.Points {
+		pointTimes[i] = point.Time
+		if i > 0 {
+			delta := point.Time.Sub(pointTimes[i-1])
+			if delta > 0 {
+				deltas = append(deltas, delta)
+			}
+		}
 	}
-	return publicMetricSeriesFromCore(series, metricstore.FillMetricSeries(core, start, end))
-}
 
-func publicMetricSeriesFromCore(base publicMetricSeries, series metricstore.MetricSeries) publicMetricSeries {
-	base.EntityID = series.EntityID
-	base.Tags = series.Tags
-	base.IntervalSeconds = series.Interval.Seconds()
-	base.Points = make([]publicMetricPoint, 0, len(series.Points))
-	for _, point := range series.Points {
-		base.Points = append(base.Points, publicMetricPoint{entityID: series.EntityID, Time: point.Time.UTC(), Value: point.Value, Count: point.Count, Tags: point.Tags, Labels: point.Labels})
+	expectedInterval := time.Duration(series.IntervalSeconds * float64(time.Second))
+	// Two deltas are the minimum needed to distinguish a regular cadence from
+	// one isolated long gap. A lower quartile keeps outages from inflating the
+	// inferred cadence when the rest of the series is regular.
+	if len(deltas) >= 2 {
+		sort.Slice(deltas, func(i, j int) bool { return deltas[i] < deltas[j] })
+		observedInterval := deltas[(len(deltas)-1)/4]
+		if observedInterval > expectedInterval {
+			expectedInterval = observedInterval
+		}
 	}
-	base.Count = len(base.Points)
-	return base
+	if expectedInterval > 0 {
+		series.IntervalSeconds = expectedInterval.Seconds()
+	}
+
+	nullPoint := func(at time.Time) publicMetricPoint {
+		return publicMetricPoint{
+			Time:  at.UTC(),
+			Value: nil,
+			Tags:  series.Tags,
+		}
+	}
+	filled := make([]publicMetricPoint, 0, len(series.Points)+2)
+	if len(pointTimes) == 0 || start.Before(pointTimes[0]) {
+		filled = append(filled, nullPoint(start))
+	}
+	for i, point := range series.Points {
+		if i > 0 && expectedInterval > 0 && series.Points[i-1].Value != nil && point.Value != nil {
+			delta := pointTimes[i].Sub(pointTimes[i-1])
+			if delta > expectedInterval+expectedInterval/2 {
+				filled = append(filled, nullPoint(pointTimes[i-1].Add(expectedInterval)))
+			}
+		}
+		filled = append(filled, point)
+	}
+	if len(pointTimes) == 0 || pointTimes[len(pointTimes)-1].Before(end) {
+		filled = append(filled, nullPoint(end))
+	}
+	series.Points = filled
+	series.Count = len(filled)
+	return series
 }
 
 func publicMetricTagsKey(tags map[string]string) string {
@@ -632,6 +576,40 @@ func clonePublicMetricTags(tags map[string]string) map[string]string {
 		out[key] = value
 	}
 	return out
+}
+
+func publicMetricEntityIDs(ctx context.Context, requested []string) ([]string, *rpc.JsonRpcError) {
+	allClients, err := clients.GetAllClientBasicInfo()
+	if err != nil {
+		return nil, rpc.MakeError(rpc.InternalError, "Failed to retrieve client information: "+err.Error(), nil)
+	}
+	isLogin := isLoginFromCtx(ctx)
+	hidden := make(map[string]bool, len(allClients))
+	visible := make(map[string]bool, len(allClients))
+	var allVisible []string
+	for _, client := range allClients {
+		if client.Hidden {
+			hidden[client.UUID] = true
+		}
+		if client.Hidden && !isLogin {
+			continue
+		}
+		visible[client.UUID] = true
+		allVisible = append(allVisible, client.UUID)
+	}
+	if len(requested) == 0 {
+		return allVisible, nil
+	}
+	out := make([]string, 0, len(requested))
+	for _, entityID := range requested {
+		if hidden[entityID] && !isLogin {
+			continue
+		}
+		if visible[entityID] || !hidden[entityID] {
+			out = append(out, entityID)
+		}
+	}
+	return out, nil
 }
 
 func normalizeStringList(groups ...[]string) []string {
@@ -679,6 +657,9 @@ func metricQueryHours(hours float64) time.Duration {
 func resolveMetricMaxPoints(metricKey string, params publicMetricQueryParams) (int, error) {
 	maxPoints := params.MaxPoints
 	if maxPoints == 0 {
+		maxPoints = params.DownsamplePoints
+	}
+	if maxPoints == 0 {
 		maxPoints = defaultMetricQueryPoints
 	}
 	if v, ok := params.PointsByMetric[metricKey]; ok {
@@ -694,9 +675,10 @@ func resolveMetricMaxPoints(metricKey string, params publicMetricQueryParams) (i
 }
 
 func resolveMetricAggregation(metricKey string, params publicMetricQueryParams) metric.Aggregation {
-	raw := firstNonEmpty(params.Aggregation, params.Algorithm)
+	raw := firstNonEmpty(params.Aggregation, params.DownsampleAlgorithm, params.Algorithm)
 	if v := firstNonEmpty(
 		params.AggregationByMetric[metricKey],
+		params.DownsampleAlgorithmByMetric[metricKey],
 		params.AlgorithmByMetric[metricKey],
 	); v != "" {
 		raw = v
@@ -707,12 +689,43 @@ func resolveMetricAggregation(metricKey string, params publicMetricQueryParams) 
 	return metric.Aggregation(normalizeMetricAggregation(raw))
 }
 
+func resolveMetricDownsample(metricKey string, params publicMetricQueryParams) bool {
+	downsample := true
+	if params.Downsample != nil {
+		downsample = *params.Downsample
+	}
+	if params.ServerDownsample != nil {
+		downsample = *params.ServerDownsample
+	}
+	if v, ok := params.DownsampleByMetric[metricKey]; ok {
+		downsample = v
+	}
+	if v, ok := params.ServerDownsampleByMetric[metricKey]; ok {
+		downsample = v
+	}
+	return downsample
+}
+
 func resolveMetricFillEmpty(params publicMetricQueryParams) bool {
 	return params.FillEmpty != nil && *params.FillEmpty
 }
 
 func publicMetricValue(value float64) *float64 {
 	return &value
+}
+
+func publicRawMetricValue(metricName string, value float64, fillEmpty bool) *float64 {
+	if isNullPingMetricValue(metricName, value, fillEmpty) {
+		return nil
+	}
+	return publicMetricValue(value)
+}
+
+func isNullPingMetricValue(metricName string, value float64, fillEmpty bool) bool {
+	if !fillEmpty || value != -1 {
+		return false
+	}
+	return metricName == metricstore.MetricPingLatency || metricName == metricstore.MetricPingLoss
 }
 
 type publicPingMetricAggregateGroups struct {
@@ -725,79 +738,32 @@ type publicPingMetricAggregateGroups struct {
 	StdDev        map[string][]metric.AggregatePoint
 	Loss          map[string][]metric.AggregatePoint
 	LossAvailable bool
+	Window        map[string]metric.PingDistribution
 }
 
-func loadPublicPingMetricAggregateGroups(ctx context.Context, store *metric.Store, entityIDs []string, start, end time.Time, maxPoints int, now time.Time) (map[string]publicPingMetricAggregateGroups, time.Duration, error) {
-	latencyAggregations := []metric.Aggregation{
-		metric.AggAvg,
-		metric.AggMin,
-		metric.AggMax,
-		metric.AggLast,
-		metric.AggP50,
-		metric.AggP99,
-		metric.AggStdDev,
+func publicPingMetricGroupsFromSummary(summary metric.SeriesSummary) publicPingMetricAggregateGroups {
+	loss := groupPingMetricAggregatePointsByTask(summary.Loss)
+	return publicPingMetricAggregateGroups{
+		Avg:           groupPingMetricAggregatePointsByTask(summary.Avg),
+		Min:           groupPingMetricAggregatePointsByTask(summary.Min),
+		Max:           groupPingMetricAggregatePointsByTask(summary.Max),
+		Last:          groupPingMetricAggregatePointsByTask(summary.Last),
+		P50:           groupPingMetricAggregatePointsByTask(summary.P50),
+		P99:           groupPingMetricAggregatePointsByTask(summary.P99),
+		StdDev:        groupPingMetricAggregatePointsByTask(summary.StdDev),
+		Loss:          loss,
+		LossAvailable: pingMetricGroupsHaveData(loss),
 	}
-	loaded, err := metricstore.QueryMetrics(ctx, metricstore.MetricsQuery{
-		Store: store, Mode: metricstore.QuerySeries, Source: metricstore.SourceRollup,
-		Specs: []metricstore.MetricSpec{
-			{Name: metricstore.MetricPingLatency, Aggregations: latencyAggregations, MaxPoints: maxPoints},
-			{Name: metricstore.MetricPingLoss, Aggregations: []metric.Aggregation{metric.AggAvg}, MaxPoints: maxPoints},
-		},
-		Entities: metricstore.EntityScope{IDs: entityIDs}, Start: start, End: end, Order: metric.OrderAsc,
-		Grouping: metricstore.GroupSeries, Rounding: metricstore.RoundCeil, AllowMissing: true, Now: now,
-	})
-	if err != nil {
-		return nil, 0, err
-	}
-	latency := loaded.Values[metricstore.MetricPingLatency]
-	lossPoints := loaded.Values[metricstore.MetricPingLoss][metric.AggAvg]
-
-	avg := groupPingMetricAggregatePointsByEntity(latency[metric.AggAvg])
-	minimum := groupPingMetricAggregatePointsByEntity(latency[metric.AggMin])
-	maximum := groupPingMetricAggregatePointsByEntity(latency[metric.AggMax])
-	last := groupPingMetricAggregatePointsByEntity(latency[metric.AggLast])
-	p50 := groupPingMetricAggregatePointsByEntity(latency[metric.AggP50])
-	p99 := groupPingMetricAggregatePointsByEntity(latency[metric.AggP99])
-	stddev := groupPingMetricAggregatePointsByEntity(latency[metric.AggStdDev])
-	loss := groupPingMetricAggregatePointsByEntity(lossPoints)
-
-	entitySet := make(map[string]struct{})
-	for _, groups := range []map[string]map[string][]metric.AggregatePoint{avg, minimum, maximum, last, p50, p99, stddev, loss} {
-		for currentEntityID := range groups {
-			entitySet[currentEntityID] = struct{}{}
-		}
-	}
-	result := make(map[string]publicPingMetricAggregateGroups, len(entitySet))
-	for currentEntityID := range entitySet {
-		entityLoss := loss[currentEntityID]
-		result[currentEntityID] = publicPingMetricAggregateGroups{
-			Avg:           avg[currentEntityID],
-			Min:           minimum[currentEntityID],
-			Max:           maximum[currentEntityID],
-			Last:          last[currentEntityID],
-			P50:           p50[currentEntityID],
-			P99:           p99[currentEntityID],
-			StdDev:        stddev[currentEntityID],
-			Loss:          entityLoss,
-			LossAvailable: pingMetricGroupsHaveData(entityLoss),
-		}
-	}
-	return result, loaded.Intervals[metricstore.MetricPingLatency], nil
 }
 
-func groupPingMetricAggregatePointsByEntity(points []metric.AggregatePoint) map[string]map[string][]metric.AggregatePoint {
-	out := make(map[string]map[string][]metric.AggregatePoint)
+func groupPingMetricAggregatePointsByTask(points []metric.AggregatePoint) map[string][]metric.AggregatePoint {
+	out := make(map[string][]metric.AggregatePoint)
 	for _, point := range points {
 		taskID := strings.TrimSpace(point.Tags["task_id"])
 		if taskID == "" {
 			continue
 		}
-		byTask := out[point.EntityID]
-		if byTask == nil {
-			byTask = make(map[string][]metric.AggregatePoint)
-			out[point.EntityID] = byTask
-		}
-		byTask[taskID] = append(byTask[taskID], point)
+		out[taskID] = append(out[taskID], point)
 	}
 	return out
 }
@@ -828,6 +794,10 @@ func publicPingStatsFromAggregateGroups(entityID string, groups publicPingMetric
 		if len(taskFilter) > 0 && !taskFilter[taskID] {
 			continue
 		}
+		task, ok := taskMap[taskID]
+		if !ok || !task.AppliesToClient(entityID) {
+			continue
+		}
 
 		total := aggregatePointCount(groups.Avg[taskID])
 		if total == 0 {
@@ -838,16 +808,34 @@ func publicPingStatsFromAggregateGroups(entityID string, groups publicPingMetric
 		}
 
 		lossRate, valid, approximate := publicPingLossRate(groups.Avg[taskID], groups.Loss[taskID], total, groups.LossAvailable)
-		avg, _ := weightedAggregateValue(groups.Avg[taskID], true)
-		p50, _ := weightedAggregateValue(groups.P50[taskID], true)
-		p99, _ := weightedAggregateValue(groups.P99[taskID], true)
-		stddev, _ := weightedAggregateValue(groups.StdDev[taskID], false)
-		minimum := positiveAggregateMin(groups.Min[taskID])
-		maximum := positiveAggregateMax(groups.Max[taskID])
-		latest := latestPositiveAggregate(groups.Last[taskID])
-		if latest == nil {
-			latest = latestPositiveAggregate(groups.Avg[taskID])
+		// Latency buckets count failed probes in Count, and a bucket of only
+		// failures comes back as 0. Re-weight by valid samples so failures do not
+		// drag avg/min/percentiles down.
+		avgPoints := validPingLatencyPoints(groups.Avg[taskID], groups.Loss[taskID], groups.LossAvailable)
+		avg, _ := weightedAggregateValue(avgPoints, true)
+		var p50, p99, stddev *float64
+		if window, ok := groups.Window[taskID]; ok && window.OK {
+			p50Value, p99Value, stddevValue := window.P50, window.P99, window.StdDev
+			p50, p99, stddev = &p50Value, &p99Value, &stddevValue
 		}
+		minimum := positiveAggregateMin(validPingLatencyPoints(groups.Min[taskID], groups.Loss[taskID], groups.LossAvailable))
+		maximum := positiveAggregateMax(validPingLatencyPoints(groups.Max[taskID], groups.Loss[taskID], groups.LossAvailable))
+		latest := latestPositiveAggregate(validPingLatencyPoints(groups.Last[taskID], groups.Loss[taskID], groups.LossAvailable))
+		if latest == nil {
+			latest = latestPositiveAggregate(avgPoints)
+		}
+		if valid <= 0 {
+			// Every probe failed. A bucket holding only failures is aggregated
+			// over zero valid samples and comes back as 0, which is not a latency.
+			avg, p50, p99, stddev, minimum, maximum, latest = nil, nil, nil, nil, nil, nil, nil
+		}
+		avg = roundLatencyPointer(avg)
+		p50 = roundLatencyPointer(p50)
+		p99 = roundLatencyPointer(p99)
+		stddev = roundLatencyPointer(stddev)
+		minimum = roundLatencyPointer(minimum)
+		maximum = roundLatencyPointer(maximum)
+		latest = roundLatencyPointer(latest)
 
 		stat := publicPingMetricTaskStats{
 			EntityID:        entityID,
@@ -865,11 +853,9 @@ func publicPingStatsFromAggregateGroups(entityID string, groups publicPingMetric
 			P99:             p99,
 			StdDev:          stddev,
 		}
-		if task, ok := taskMap[taskID]; ok {
-			stat.Name = task.Name
-			stat.Type = task.Type
-			stat.Interval = task.Interval
-		}
+		stat.Name = task.Name
+		stat.Type = task.Type
+		stat.Interval = task.Interval
 		if p50 != nil && p99 != nil && *p50 > 0 && *p99 >= *p50 {
 			adjustedBase := math.Max(math.Min(*p50, 50.0), 10.0)
 			stat.P99P50Ratio = (*p99 - *p50) / adjustedBase
@@ -963,6 +949,47 @@ func publicPingLossRate(latencyPoints, lossPoints []metric.AggregatePoint, total
 	return float64(lost) / float64(total) * 100, valid, true
 }
 
+// validPingLatencyPoints drops latency buckets in which every probe failed and
+// re-weights partially failed buckets by their number of valid probes, using the
+// per-bucket loss ratio. Without loss data the points are returned unchanged
+// (failed probes are then already negative and filtered by the callers).
+func validPingLatencyPoints(points, lossPoints []metric.AggregatePoint, lossAvailable bool) []metric.AggregatePoint {
+	if !lossAvailable || len(points) == 0 {
+		return points
+	}
+	lossByBucket := make(map[int64]float64, len(lossPoints))
+	for _, point := range lossPoints {
+		if point.Count <= 0 {
+			continue
+		}
+		lossByBucket[point.Bucket.UTC().UnixNano()] = math.Max(0, math.Min(1, point.Value))
+	}
+	out := make([]metric.AggregatePoint, 0, len(points))
+	for _, point := range points {
+		if point.Count <= 0 {
+			continue
+		}
+		valid := point.Count
+		if ratio, ok := lossByBucket[point.Bucket.UTC().UnixNano()]; ok {
+			valid = int(math.Round(float64(point.Count) * (1 - ratio)))
+		}
+		if valid <= 0 {
+			continue
+		}
+		point.Count = valid
+		out = append(out, point)
+	}
+	return out
+}
+
+func roundLatencyPointer(value *float64) *float64 {
+	if value == nil {
+		return nil
+	}
+	rounded := metricstore.RoundLatencyMS(*value)
+	return &rounded
+}
+
 func weightedAggregateValue(points []metric.AggregatePoint, skipNegative bool) (*float64, int) {
 	sum := 0.0
 	count := 0
@@ -1011,6 +1038,8 @@ func positiveAggregateMax(points []metric.AggregatePoint) *float64 {
 	return out
 }
 
+// latestPositiveAggregate returns the newest non-negative bucket value. Zero is
+// kept because sub-millisecond latency can legitimately round to 0.
 func latestPositiveAggregate(points []metric.AggregatePoint) *float64 {
 	var out *float64
 	var latest time.Time
@@ -1045,6 +1074,21 @@ func normalizeMetricAggregation(raw string) string {
 	default:
 		return strings.ToLower(strings.TrimSpace(raw))
 	}
+}
+
+func metricDownsampleInterval(rangeDuration time.Duration, maxPoints int) time.Duration {
+	if maxPoints <= 0 {
+		maxPoints = defaultMetricQueryPoints
+	}
+	nanos := rangeDuration.Nanoseconds()
+	if nanos <= 0 {
+		return time.Second
+	}
+	interval := time.Duration((nanos + int64(maxPoints) - 1) / int64(maxPoints))
+	if interval < time.Second {
+		return time.Second
+	}
+	return metric.CeilStandardInterval(interval)
 }
 
 func maxInt(a, b int) int {

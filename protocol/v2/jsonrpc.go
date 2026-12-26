@@ -6,22 +6,29 @@ import (
 )
 
 const (
-	Version                        = "2.0"
-	MethodAgentReport              = "agent.report"
-	MethodAgentBasicInfo           = "agent.basicInfo"
-	MethodAgentPingResult          = "agent.pingResult"
-	MethodAgentTaskResult          = "agent.taskResult"
-	MethodAgentExec                = "agent.exec"
-	MethodAgentPing                = "agent.ping"
-	MethodAgentMessage             = "agent.message"
-	MethodAgentEvent               = "agent.event"
-	MethodAgentTerminal            = "agent.terminal.request"
-	MethodAgentPull                = "agent.pull"
-	MethodAgentFile                = "agent.file"
-	MethodAgentFileResult          = "agent.file.result"
-	MethodAgentStartupConfig       = "agent.startupConfig"
-	MethodAgentStartupConfigResult = "agent.startupConfig.result"
-	MethodAgentSwitchVersion       = "agent.switchVersion"
+	Version                 = "2.0"
+	MethodAgentReport       = "agent.report"
+	MethodAgentBasicInfo    = "agent.basicInfo"
+	MethodAgentPingResult   = "agent.pingResult"
+	MethodAgentRouteResult  = "agent.routeResult"
+	MethodAgentTaskResult   = "agent.taskResult"
+	MethodAgentExec         = "agent.exec"
+	MethodAgentMCPExec      = "agent.mcp.exec"
+	MethodAgentMCPCancel    = "agent.mcp.cancel"
+	MethodAgentMCPRenew     = "agent.mcp.renew"
+	MethodAgentMCPRevoke    = "agent.mcp.revoke"
+	MethodAgentMCPFile      = "agent.mcp.file"
+	MethodAgentPing         = "agent.ping"
+	MethodAgentRoute        = "agent.route"
+	MethodAgentMessage      = "agent.message"
+	MethodAgentEvent        = "agent.event"
+	MethodAgentRemote       = "agent.remote.request"
+	MethodAgentConfig       = "agent.config"
+	MethodAgentConfigResult = "agent.configResult"
+	MethodAgentPull         = "agent.pull"
+
+	CapabilityMCPFull = "mcp_full"
+	MCPFullVersion    = 1
 )
 
 type Request struct {
@@ -29,6 +36,34 @@ type Request struct {
 	Method  string `json:"method"`
 	Params  any    `json:"params,omitempty"`
 	ID      any    `json:"id,omitempty"`
+}
+
+type wireRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
+	ID      any             `json:"id,omitempty"`
+}
+
+// DecodeRequest unmarshals an incoming JSON-RPC request while keeping Params as
+// raw JSON bytes so handlers can unmarshal directly into their target struct
+// without an intermediate map[string]any round-trip.
+func DecodeRequest(data []byte, dst *Request) error {
+	var wire wireRequest
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	var params any
+	if len(wire.Params) > 0 {
+		params = wire.Params
+	}
+	*dst = Request{
+		JSONRPC: wire.JSONRPC,
+		Method:  wire.Method,
+		Params:  params,
+		ID:      wire.ID,
+	}
+	return nil
 }
 
 type Response struct {
@@ -44,6 +79,10 @@ type Event struct {
 	Params    any       `json:"params,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
 	ExpiresAt time.Time `json:"expires_at"`
+	// HandedOff is set once a websocket send succeeds or an agent pull copies
+	// the event. It stays on the queued copy until ACK. Lack of an ACK does
+	// not mean the agent never received the command.
+	HandedOff bool `json:"-"`
 }
 
 type RPCError struct {
@@ -57,106 +96,72 @@ type ReportParams struct {
 	AckEventIDs []string `json:"ack_event_ids,omitempty"`
 }
 
-type Message struct {
-	Type      string `json:"type"`
-	Content   string `json:"content"`
-	Sender    string `json:"sender"`
-	Timestamp int64  `json:"timestamp"`
-}
-
-type IPAddress struct {
-	Ipv4 string `json:"ipv4"`
-	Ipv6 string `json:"ipv6"`
-}
-
-type Report struct {
-	UUID        string            `json:"uuid,omitempty"`
-	CPU         CPUReport         `json:"cpu"`
-	Ram         RamReport         `json:"ram"`
-	Swap        RamReport         `json:"swap"`
-	Load        LoadReport        `json:"load"`
-	Disk        DiskReport        `json:"disk"`
-	Network     NetworkReport     `json:"network"`
-	Connections ConnectionsReport `json:"connections"`
-	GPU         *GPUDetailReport  `json:"gpu,omitempty"`
-	Uptime      int64             `json:"uptime"`
-	Process     int               `json:"process"`
-	Message     string            `json:"message"`
-	Method      string            `json:"method,omitempty"`
-	UpdatedAt   time.Time         `json:"updated_at"`
-}
-
-type CPUReport struct {
-	Name  string  `json:"name,omitempty"`
-	Cores int     `json:"cores,omitempty"`
-	Arch  string  `json:"arch,omitempty"`
-	Usage float64 `json:"usage,omitempty"`
-}
-
-type GPUDetailReport struct {
-	Count        int             `json:"count"`
-	AverageUsage float64         `json:"average_usage"`
-	DetailedInfo []GPUDeviceInfo `json:"detailed_info"`
-}
-
-type GPUDeviceInfo struct {
-	Name        string  `json:"name"`
-	MemoryTotal int64   `json:"memory_total"`
-	MemoryUsed  int64   `json:"memory_used"`
-	Utilization float64 `json:"utilization"`
-	Temperature float64 `json:"temperature"`
-}
-
-type RamReport struct {
-	Total int64 `json:"total"`
-	Used  int64 `json:"used"`
-}
-
-type LoadReport struct {
-	Load1  float64 `json:"load1"`
-	Load5  float64 `json:"load5"`
-	Load15 float64 `json:"load15"`
-}
-
-type DiskReport struct {
-	Total int64 `json:"total"`
-	Used  int64 `json:"used"`
-}
-
-type NetworkReport struct {
-	Up        int64 `json:"up"`
-	Down      int64 `json:"down"`
-	TotalUp   int64 `json:"totalUp"`
-	TotalDown int64 `json:"totalDown"`
-}
-
-type ConnectionsReport struct {
-	TCP int `json:"tcp"`
-	UDP int `json:"udp"`
-}
-
-type BasicInfoParams struct {
-	Info map[string]interface{} `json:"info"`
-}
-
-type PingResultParams struct {
-	TaskID     uint      `json:"task_id"`
-	PingType   string    `json:"ping_type"`
-	Value      int       `json:"value"`
-	FinishedAt time.Time `json:"finished_at"`
-}
+const (
+	TaskResultStatusFinished         = "finished"
+	TaskResultStatusInterrupted      = "interrupted"
+	InterruptedTaskResultText        = "execution status unknown"
+	DeliveryTimeoutTaskResult        = "delivery timeout"
+	RemoteManagementClosedTaskResult = "远程管理已关闭，任务未投递/已取消"
+	// ScheduledExecStoppedTaskResult is stored when a schedule is disabled, deleted,
+	// or stopped by a credential change before the agent receives the command.
+	ScheduledExecStoppedTaskResult = "定时任务已停用，命令未投递/已取消"
+)
 
 type TaskResultParams struct {
 	TaskID     string    `json:"task_id"`
 	Result     string    `json:"result"`
 	ExitCode   int       `json:"exit_code"`
 	FinishedAt time.Time `json:"finished_at"`
+	Status     string    `json:"status,omitempty"`
+}
+
+type BasicInfoParams struct {
+	Info         map[string]interface{} `json:"info"`
+	ConfigState  *ConfigParams          `json:"config_state,omitempty"`
+	ConfigResult *ConfigResultParams    `json:"config_result,omitempty"`
+	Platform     string                 `json:"platform,omitempty"`
+}
+
+type PingResultParams struct {
+	TaskID     uint      `json:"task_id"`
+	PingType   string    `json:"ping_type"`
+	Value      float64   `json:"value"`              // 延迟，单位毫秒。失败为负数。旧版 Agent 只发这个整数。
+	ValueMS    *float64  `json:"value_ms,omitempty"` // 新版 Agent 的小数毫秒。有则优先使用。
+	FinishedAt time.Time `json:"finished_at"`
+}
+
+// LatencyMS 优先使用新版 Agent 上报的小数毫秒，否则使用 value。
+func (p PingResultParams) LatencyMS() float64 {
+	if p.ValueMS != nil {
+		return *p.ValueMS
+	}
+	return p.Value
+}
+
+type RouteHop struct {
+	TTL       int     `json:"ttl"`
+	IP        string  `json:"ip,omitempty"`
+	LatencyMS float64 `json:"latency_ms,omitempty"`
+	Timeout   bool    `json:"timeout,omitempty"`
+}
+
+type RouteResultParams struct {
+	TaskID           uint       `json:"task_id"`
+	Protocol         string     `json:"protocol"`
+	Target           string     `json:"target"`
+	IPVersion        int        `json:"ip_version"`
+	Hops             []RouteHop `json:"hops,omitempty"`
+	Error            string     `json:"error,omitempty"`
+	ResolvedTargetIP string     `json:"resolved_target_ip,omitempty"`
+	TargetReached    bool       `json:"target_reached,omitempty"`
+	FinishedAt       time.Time  `json:"finished_at"`
 }
 
 type PullParams struct {
-	Capabilities []string `json:"capabilities,omitempty"`
-	AckEventIDs  []string `json:"ack_event_ids,omitempty"`
-	LastEventID  string   `json:"last_event_id,omitempty"`
+	Capabilities       []string       `json:"capabilities,omitempty"`
+	CapabilityVersions map[string]int `json:"capability_versions,omitempty"`
+	AckEventIDs        []string       `json:"ack_event_ids,omitempty"`
+	LastEventID        string         `json:"last_event_id,omitempty"`
 }
 
 type ExecParams struct {
@@ -164,10 +169,56 @@ type ExecParams struct {
 	Command string `json:"command"`
 }
 
+type MCPExecParams struct {
+	TaskID                 string    `json:"task_id"`
+	LeaseID                string    `json:"lease_id"`
+	OperationID            string    `json:"operation_id"`
+	AgentUUID              string    `json:"agent_uuid"`
+	Mode                   string    `json:"mode,omitempty"`
+	Command                string    `json:"command"`
+	Cwd                    string    `json:"cwd,omitempty"`
+	ExpiresAt              time.Time `json:"expires_at"`
+	OperationDeadline      time.Time `json:"operation_deadline"`
+	ExecutionLeaseDeadline time.Time `json:"execution_lease_deadline"`
+	RequestDigest          string    `json:"request_digest,omitempty"`
+}
+
+type MCPCancelParams struct {
+	OperationID string `json:"operation_id"`
+	LeaseID     string `json:"lease_id"`
+}
+
+type MCPRenewParams struct {
+	LeaseID                string    `json:"lease_id"`
+	ExecutionLeaseDeadline time.Time `json:"execution_lease_deadline"`
+}
+
+type MCPRevokeParams struct {
+	LeaseID string `json:"lease_id"`
+}
+
+type MCPFileParams struct {
+	TaskID                 string          `json:"task_id"`
+	LeaseID                string          `json:"lease_id"`
+	OperationID            string          `json:"operation_id"`
+	Request                json.RawMessage `json:"request"`
+	ExpiresAt              time.Time       `json:"expires_at"`
+	OperationDeadline      time.Time       `json:"operation_deadline"`
+	ExecutionLeaseDeadline time.Time       `json:"execution_lease_deadline"`
+}
+
 type PingParams struct {
 	TaskID uint   `json:"ping_task_id"`
 	Type   string `json:"ping_type"`
 	Target string `json:"ping_target"`
+}
+
+type RouteParams struct {
+	TaskID    uint   `json:"task_id"`
+	Protocol  string `json:"protocol"`
+	Target    string `json:"target"`
+	IPVersion int    `json:"ip_version"`
+	MaxHops   int    `json:"max_hops"`
 }
 
 type MessageParams struct {
@@ -181,41 +232,29 @@ type EventParams struct {
 	Data any    `json:"data,omitempty"`
 }
 
-type TerminalRequestParams struct {
+type RemoteRequestParams struct {
 	RequestID string `json:"request_id"`
+	Ticket    string `json:"ticket"`
 }
 
-type StartupConfigParams struct {
-	RequestID string `json:"request_id"`
+type ConfigParams struct {
+	Revision            uint64   `json:"revision,omitempty"`
+	MonthRotate         *int     `json:"month_rotate,omitempty"`
+	MonthRotateTime     *string  `json:"month_rotate_time,omitempty"`
+	MonthRotateTimezone *string  `json:"month_rotate_timezone,omitempty"`
+	Interval            *float64 `json:"interval,omitempty"`
+	IncludeNics         *string  `json:"include_nics,omitempty"`
+	ExcludeNics         *string  `json:"exclude_nics,omitempty"`
+	IncludeMountpoints  *string  `json:"include_mountpoints,omitempty"`
+	MemoryIncludeCache  *bool    `json:"memory_include_cache,omitempty"`
+	EnableGPU           *bool    `json:"enable_gpu,omitempty"`
 }
 
-// Config contains every effective startup setting as a flat object, including
-// credentials. It must never be exposed through public node information.
-type StartupConfigResult struct {
-	RequestID string         `json:"request_id"`
-	Config    map[string]any `json:"config,omitempty"`
-	Error     string         `json:"error,omitempty"`
-}
-
-type SwitchVersionParams struct {
-	Version string `json:"version"`
-}
-
-// FileOperation is metadata-only. File contents travel through the dedicated
-// HTTP transfer endpoint rather than through JSON-RPC.
-type FileOperation struct {
-	UUID      string         `json:"uuid"`
-	RequestID string         `json:"request_id"`
-	Op        string         `json:"op"`
-	Args      map[string]any `json:"args,omitempty"`
-}
-
-type FileResult struct {
-	UUID      string          `json:"uuid"`
-	RequestID string          `json:"request_id"`
-	OK        bool            `json:"ok"`
-	Result    json.RawMessage `json:"result,omitempty"`
-	Error     string          `json:"error,omitempty"`
+type ConfigResultParams struct {
+	Revision uint64 `json:"revision"`
+	EventID  string `json:"event_id,omitempty"`
+	Status   string `json:"status"`
+	Error    string `json:"error,omitempty"`
 }
 
 func Success(id any, result any) Response {

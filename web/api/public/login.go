@@ -1,15 +1,17 @@
 package public
 
 import (
-	"fmt"
+	"encoding/json"
+	"io"
 	"net/http"
 	"strings"
 
-	"github.com/komari-monitor/komari/database/accounts"
-	"github.com/komari-monitor/komari/database/auditlog"
-	"github.com/komari-monitor/komari/internal/config"
-	"github.com/komari-monitor/komari/utils"
-	"github.com/komari-monitor/komari/web/api"
+	"github.com/nuomiiiii/lite/database/accounts"
+	"github.com/nuomiiiii/lite/database/auditlog"
+	"github.com/nuomiiiii/lite/pkg/config"
+	"github.com/nuomiiiii/lite/utils"
+	"github.com/nuomiiiii/lite/web/api"
+	"github.com/nuomiiiii/lite/web/remotectl"
 
 	"github.com/gin-gonic/gin"
 )
@@ -21,6 +23,10 @@ type LoginRequest struct {
 }
 
 const sessionCookieMaxAge = 2592000
+
+func sessionCookieMaxAgeSeconds() int {
+	return accounts.SessionTTLSeconds()
+}
 
 func setSessionCookie(c *gin.Context, value string, maxAge int) {
 	http.SetCookie(c.Writer, &http.Cookie{
@@ -41,8 +47,14 @@ func Login(c *gin.Context) {
 		return
 	}
 
+	bodyBytes, err := io.ReadAll(c.Request.Body)
+	if err != nil {
+		api.RespondError(c, http.StatusBadRequest, "Invalid request body: "+err.Error())
+		return
+	}
 	var data LoginRequest
-	if err := c.ShouldBindJSON(&data); err != nil {
+	err = json.Unmarshal(bodyBytes, &data)
+	if err != nil {
 		api.RespondError(c, http.StatusBadRequest, "Invalid request body: "+err.Error())
 		return
 	}
@@ -51,64 +63,51 @@ func Login(c *gin.Context) {
 		return
 	}
 
-	ua := auditlog.Truncate(strings.TrimSpace(c.Request.UserAgent()), 160)
-	uuid, success := accounts.CheckPassword(data.Username, data.Password)
-	if !success {
-		msg := fmt.Sprintf("Login failed (password): username=%s, reason=invalid credentials", data.Username)
-		if ua != "" {
-			msg += ", ua=" + ua
-		}
-		auditlog.Log(c.ClientIP(), "", msg, "warn")
+	uuid, err := accounts.AuthenticatePassword(data.Username, data.Password, c.ClientIP())
+	if accounts.IsPasswordBusy(err) {
+		api.RespondError(c, http.StatusTooManyRequests, err.Error())
+		return
+	}
+	if err != nil || uuid == "" {
 		api.RespondError(c, http.StatusUnauthorized, "Invalid credentials")
 		return
 	}
-	// 2FA
-	user, _ := accounts.GetUserByUUID(uuid)
-	userLabel := auditlog.FormatUser(user.Username, uuid)
-	used2FA := user.TwoFactor != ""
-	if used2FA { // 开启了2FA
-		if data.TwoFa == "" {
+	user, err := accounts.GetUserByUUID(uuid)
+	if err != nil {
+		api.RespondError(c, http.StatusInternalServerError, "Failed to verify login")
+		return
+	}
+	if user.TwoFactor != "" {
+		if strings.TrimSpace(data.TwoFa) == "" {
 			api.RespondError(c, http.StatusUnauthorized, "2FA code is required")
 			return
 		}
-		if ok, err := accounts.Verify2Fa(uuid, data.TwoFa); err != nil || !ok {
-			msg := fmt.Sprintf("Login failed (password): user=%s, reason=invalid 2FA code", userLabel)
-			if ua != "" {
-				msg += ", ua=" + ua
-			}
-			auditlog.Log(c.ClientIP(), uuid, msg, "warn")
-			api.RespondError(c, http.StatusUnauthorized, "Invalid 2FA code")
+		ok, verifyErr := accounts.Verify2Fa(uuid, data.TwoFa)
+		if verifyErr != nil {
+			api.RespondError(c, http.StatusInternalServerError, "Failed to verify login")
+			return
+		}
+		if !ok {
+			accounts.RecordLoginFailure(c.ClientIP(), data.Username)
+			api.RespondError(c, http.StatusUnauthorized, "Invalid credentials")
 			return
 		}
 	}
-	// Create session
-	session, err := accounts.CreateSession(uuid, sessionCookieMaxAge, c.Request.UserAgent(), c.ClientIP(), "password")
+	session, err := accounts.CreateSession(uuid, sessionCookieMaxAgeSeconds(), c.Request.UserAgent(), c.ClientIP(), "password")
 	if err != nil {
 		api.RespondError(c, http.StatusInternalServerError, "Failed to create session: "+err.Error())
 		return
 	}
-	setSessionCookie(c, session, sessionCookieMaxAge)
-	msg := fmt.Sprintf("Logged in (password): user=%s, 2fa=%t", userLabel, used2FA)
-	if ua != "" {
-		msg += ", ua=" + ua
-	}
-	auditlog.Log(c.ClientIP(), uuid, msg, "login")
-	api.RespondSuccess(c, gin.H{"set-cookie": gin.H{"session_token": session}})
+	setSessionCookie(c, session, sessionCookieMaxAgeSeconds())
+	accounts.ClearLoginFailures(c.ClientIP(), data.Username)
+	auditlog.Event(c.ClientIP(), uuid, "login", "audit.login_password", nil)
+	api.RespondSuccess(c, gin.H{})
 }
 func Logout(c *gin.Context) {
 	session, _ := c.Cookie("session_token")
-	actorUUID := ""
-	msg := "Logged out"
-	if session != "" {
-		if user, err := accounts.GetUserBySession(session); err == nil {
-			actorUUID = user.UUID
-			msg = fmt.Sprintf("Logged out: user=%s, session=%s", auditlog.FormatUser(user.Username, user.UUID), auditlog.MaskToken(session))
-		} else {
-			msg = fmt.Sprintf("Logged out: session=%s", auditlog.MaskToken(session))
-		}
-	}
 	accounts.DeleteSession(session)
+	remotectl.RevokeLogin(session)
 	setSessionCookie(c, "", -1)
-	auditlog.Log(c.ClientIP(), actorUUID, msg, "logout")
+	auditlog.Event(c.ClientIP(), "", "logout", "audit.logout", nil)
 	c.Redirect(302, "/")
 }

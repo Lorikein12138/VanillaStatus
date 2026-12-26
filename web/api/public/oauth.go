@@ -2,15 +2,15 @@ package public
 
 import (
 	"fmt"
-	"slices"
-	"strings"
+	"net/url"
 
 	"github.com/gin-gonic/gin"
-	"github.com/komari-monitor/komari/database/accounts"
-	"github.com/komari-monitor/komari/database/auditlog"
-	"github.com/komari-monitor/komari/internal/config"
-	"github.com/komari-monitor/komari/utils"
-	"github.com/komari-monitor/komari/web/oauth"
+	"github.com/nuomiiiii/lite/database/accounts"
+	"github.com/nuomiiiii/lite/database/auditlog"
+	"github.com/nuomiiiii/lite/pkg/config"
+	"github.com/nuomiiiii/lite/utils"
+	"github.com/nuomiiiii/lite/web/oauth"
+	"github.com/nuomiiiii/lite/web/passkey"
 )
 
 // /api/oauth
@@ -22,77 +22,97 @@ func OAuth(c *gin.Context) {
 	}
 
 	authURL, state := oauth.CurrentProvider().GetAuthorizationURL(utils.GetCallbackURL(c))
+	secure := utils.GetScheme(c) == "https"
 
-	c.SetCookie("oauth_state", state, 3600, "/", "", false, true)
+	c.SetCookie("oauth_state", state, 3600, "/", "", secure, true)
 
 	c.Redirect(302, authURL)
 }
 
 // /api/oauth_callback
 func OAuthCallback(c *gin.Context) {
+	secure := utils.GetScheme(c) == "https"
 
 	// 验证state防止CSRF攻击
 	state, _ := c.Cookie("oauth_state")
-	c.SetCookie("oauth_state", "", -1, "/", "", false, true)
+	c.SetCookie("oauth_state", "", -1, "/", "", secure, true)
 
-	// 获取当前OAuth提供商名称
-	providerName := oauth.CurrentProvider().GetName()
-
-	// QQ 经聚合平台中转，state 可能不匹配，只校验非空；其他提供商严格校验匹配
-	skipStateMatch := slices.Contains([]string{"qq"}, providerName)
-	if state == "" || (!skipStateMatch && state != c.Query("state")) {
+	if state == "" || state != c.Query("state") {
 		c.JSON(400, gin.H{"status": "error", "error": "Invalid state"})
 		return
 	}
 
 	queries := make(map[string]string)
 	for key, values := range c.Request.URL.Query() {
-		queries[key] = values[0]
+		if len(values) > 0 {
+			queries[key] = values[0]
+		}
 	}
 	oidcUser, err := oauth.CurrentProvider().OnCallback(c, state, queries, utils.GetCallbackURL(c))
 	if err != nil {
+		if _, bindErr := c.Cookie("binding_external_account"); bindErr == nil {
+			redirectOAuthAccountError(c, "oauth_error")
+			return
+		}
+		if _, confirmErr := c.Cookie("passkey_confirm_account"); confirmErr == nil {
+			redirectPasskeyConfirmError(c, "passkey_confirm_failed")
+			return
+		}
 		c.JSON(500, gin.H{"status": "error", "error": "Failed to get user info: " + err.Error()})
 		return
 	}
 
 	// ID作为SSO ID
-	sso_id := fmt.Sprintf("%s_%s", providerName, oidcUser.UserId)
+	sso_id := fmt.Sprintf("%s_%s", oauth.CurrentProvider().GetName(), oidcUser.UserId)
 
 	// 如果cookie中有binding_external_account，说明是绑定外部账号
+	// 否则如果是 passkey_confirm_account，说明是添加通行密钥时的 SSO 确认
 	// 否则是登录
 	uuid, _ := c.Cookie("binding_external_account")
-	c.SetCookie("binding_external_account", "", -1, "/", "", false, true)
+	c.SetCookie("binding_external_account", "", -1, "/", "", secure, true)
 	if uuid != "" {
 		// 绑定外部账号
 		session, _ := c.Cookie("session_token")
 		user, err := accounts.GetUserBySession(session)
 		if err != nil || user.UUID != uuid {
-			c.JSON(500, gin.H{"status": "error", "message": "Binding failed"})
+			redirectOAuthAccountError(c, "bind_failed")
 			return
 		}
-		if err := accounts.BindingExternalAccount(user.UUID, sso_id); err != nil {
-			c.JSON(500, gin.H{"status": "error", "message": "Binding failed"})
+		err = accounts.BindingExternalAccount(user.UUID, sso_id)
+		if err != nil {
+			redirectOAuthAccountError(c, "bind_failed")
 			return
 		}
-		auditlog.Log(
-			c.ClientIP(),
-			user.UUID,
-			fmt.Sprintf("Bound external account (OAuth): user=%s, provider=%s, sso_id=%s", auditlog.FormatUser(user.Username, user.UUID), providerName, sso_id),
-			"login",
-		)
-		c.Redirect(302, "/admin/dashboard")
+		auditlog.Event(c.ClientIP(), user.UUID, "login", "audit.sso_bind", nil)
+		c.Redirect(302, "/admin/settings/account-security?tab=github")
+		return
+	}
+
+	confirmUUID, _ := c.Cookie("passkey_confirm_account")
+	c.SetCookie("passkey_confirm_account", "", -1, "/", "", secure, true)
+	if confirmUUID != "" {
+		session, _ := c.Cookie("session_token")
+		user, err := accounts.GetUserBySession(session)
+		sessionUUID := ""
+		boundSSID := ""
+		if err == nil {
+			sessionUUID = user.UUID
+			boundSSID = user.SSOID
+		}
+		if code := passkeySSOConfirmError(sessionUUID, confirmUUID, boundSSID, sso_id); code != "" {
+			redirectPasskeyConfirmError(c, code)
+			return
+		}
+		token := passkey.PutConfirmGrant(user.UUID)
+		c.SetCookie("passkey_confirm_ok", token, int(passkeyConfirmCookieSeconds), "/", "", secure, true)
+		auditlog.Event(c.ClientIP(), user.UUID, "info", "audit.sso_passkey", nil)
+		c.Redirect(302, "/admin/settings/account-security?tab=passkeys&passkey_confirm=ok")
 		return
 	}
 
 	// 尝试获取用户
 	user, err := accounts.GetUserBySSO(sso_id)
 	if err != nil {
-		auditlog.Log(
-			c.ClientIP(),
-			"",
-			fmt.Sprintf("OAuth login failed: provider=%s, sso_id=%s, reason=account not bound", providerName, sso_id),
-			"warn",
-		)
 		c.JSON(401, gin.H{
 			"status":  "error",
 			"message": "please log in and bind your external account first.",
@@ -101,19 +121,46 @@ func OAuthCallback(c *gin.Context) {
 	}
 
 	// 创建会话
-	session, err := accounts.CreateSession(user.UUID, sessionCookieMaxAge, c.Request.UserAgent(), c.ClientIP(), "oauth")
+	session, err := accounts.CreateSession(user.UUID, sessionCookieMaxAgeSeconds(), c.Request.UserAgent(), c.ClientIP(), "oauth")
 	if err != nil {
 		c.JSON(500, gin.H{"status": "error", "message": err.Error()})
 		return
 	}
 
 	// 设置cookie并返回
-	setSessionCookie(c, session, sessionCookieMaxAge)
-	ua := auditlog.Truncate(strings.TrimSpace(c.Request.UserAgent()), 160)
-	msg := fmt.Sprintf("Logged in (OAuth): user=%s, provider=%s, sso_id=%s", auditlog.FormatUser(user.Username, user.UUID), providerName, sso_id)
-	if ua != "" {
-		msg += ", ua=" + ua
+	setSessionCookie(c, session, sessionCookieMaxAgeSeconds())
+	auditlog.Event(c.ClientIP(), user.UUID, "login", "audit.login_oauth", nil)
+	c.Redirect(302, "/admin")
+}
+
+func redirectOAuthAccountError(c *gin.Context, code string) {
+	switch code {
+	case "bind_failed", "oauth_denied", "oauth_error":
+	default:
+		code = "oauth_error"
 	}
-	auditlog.Log(c.ClientIP(), user.UUID, msg, "login")
-	c.Redirect(302, "/admin/dashboard")
+	c.Redirect(302, "/admin/settings/account-security?tab=github&oauth_error="+url.QueryEscape(code))
+}
+
+const passkeyConfirmCookieSeconds = 300
+
+func passkeySSOConfirmError(sessionUUID, cookieUUID, boundSSID, callbackSSID string) string {
+	if sessionUUID == "" || cookieUUID == "" || sessionUUID != cookieUUID {
+		return "passkey_confirm_failed"
+	}
+	if boundSSID == "" || boundSSID != callbackSSID {
+		return "passkey_confirm_mismatch"
+	}
+	return ""
+}
+
+func redirectPasskeyConfirmError(c *gin.Context, code string) {
+	switch code {
+	case "passkey_confirm_failed", "passkey_confirm_mismatch":
+	default:
+		code = "passkey_confirm_failed"
+	}
+	c.SetCookie("passkey_confirm_account", "", -1, "/", "", false, true)
+	c.SetCookie("passkey_confirm_ok", "", -1, "/", "", false, true)
+	c.Redirect(302, "/admin/settings/account-security?tab=passkeys&oauth_error="+url.QueryEscape(code))
 }

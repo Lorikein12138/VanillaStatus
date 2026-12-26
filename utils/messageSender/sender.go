@@ -1,174 +1,338 @@
 package messageSender
 
 import (
-	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
-	"reflect"
 	"strings"
+	"sync"
 	"time"
 
-	"github.com/komari-monitor/komari/database/auditlog"
-	"github.com/komari-monitor/komari/database/clients"
-	"github.com/komari-monitor/komari/database/models"
-	"github.com/komari-monitor/komari/internal/config"
+	logger "github.com/nuomiiiii/lite/utils/log"
+
+	"github.com/nuomiiiii/lite/database"
+	"github.com/nuomiiiii/lite/database/auditlog"
+	"github.com/nuomiiiii/lite/database/models"
+	"github.com/nuomiiiii/lite/pkg/config"
+	"github.com/nuomiiiii/lite/utils/messageSender/factory"
+	"gorm.io/gorm"
 )
 
-// SendNotification 是通知发送的统一实现：解析事件中的客户端 UUID（外部传入可只含
-// UUID 字段）后委托 SendEvent。内部调用与 admin:sendNotification RPC 共用此实现。
-func SendNotification(event models.EventMessage) error {
-	return SendNotificationWithActor("", "", event)
+var (
+	providers                = map[string]factory.IMessageSender{}
+	mu                       = sync.Mutex{}
+	once                     = sync.Once{}
+	loadNotificationSettings = config.GetMany
+	writeSendAudit           = auditlog.Event
+	channelsForKind          = storedChannels
+)
+
+func CurrentProvider() factory.IMessageSender {
+	mu.Lock()
+	defer mu.Unlock()
+	if provider, ok := providers["email"]; ok {
+		return provider
+	}
+	for _, provider := range providers {
+		return provider
+	}
+	return nil
 }
 
-// SendNotificationWithActor 与 SendNotification 相同，但会在审计日志中记录触发该通知的操作者 IP 与 UUID。
-func SendNotificationWithActor(ip, actor string, event models.EventMessage) error {
-	if len(event.Clients) > 0 {
-		eventClients := make([]models.Client, 0, len(event.Clients))
-		for _, c := range event.Clients {
-			if c.UUID == "" {
-				continue
-			}
-			if full, err := clients.GetClientByUUID(c.UUID); err == nil {
-				eventClients = append(eventClients, full)
+func providerByName(name string) factory.IMessageSender {
+	mu.Lock()
+	defer mu.Unlock()
+	return providers[name]
+}
+
+// Shutdown 销毁已加载的消息发送 provider。供关闭流程调用。
+func Shutdown() error {
+	flushDigestBatches()
+	mu.Lock()
+	defer mu.Unlock()
+	var errs []error
+	for name, provider := range providers {
+		if provider != nil {
+			if err := provider.Destroy(); err != nil {
+				errs = append(errs, err)
 			}
 		}
-		if len(eventClients) == 0 {
-			return fmt.Errorf("none of the specified clients exist")
-		}
-		event.Clients = eventClients
+		delete(providers, name)
 	}
-	return SendEventWithActor(ip, actor, event)
+	return errors.Join(errs...)
+}
+
+func Initialize() {
+	go func() {
+		once.Do(func() {
+			all := factory.GetAllMessageSenders()
+			for _, provider := range all {
+				if _, err := database.GetMessageSenderConfigByName(provider.GetName()); err == nil {
+					continue
+				}
+				// 如果数据库中没有该提供者的配置，则保存默认配置
+				config := provider.GetConfiguration()
+				configBytes, err := json.Marshal(config)
+				if err != nil {
+					logger.Errorf("message-sender", "Failed to marshal config for provider %s: %v", provider.GetName(), err)
+					return
+				}
+				if err := database.SaveMessageSenderConfig(&models.MessageSenderProvider{
+					Name:     provider.GetName(),
+					Addition: string(configBytes),
+				}); err != nil {
+					logger.Errorf("message-sender", "Failed to save default config for provider %s: %v", provider.GetName(), err)
+					return
+				}
+			}
+		})
+	}()
+	if err := EnsureRoutes(); err != nil {
+		logger.Errorf("message-sender", "Failed to prepare notification routes: %v", err)
+	}
+	if err := SyncProviders(); err != nil {
+		logger.Errorf("message-sender", "Failed to load notification channels: %v", err)
+	}
 }
 
 func SendEvent(event models.EventMessage) error {
-	return SendEventWithActor("", "", event)
-}
-
-func SendEventWithActor(ip, actor string, event models.EventMessage) error {
 	if event.Time.IsZero() {
 		event.Time = time.Now().UTC()
 	} else {
 		event.Time = event.Time.UTC()
 	}
+	cfg, template, err := notificationDeliverySettings()
+	if err != nil {
+		return err
+	}
+	enabled, _ := cfg[config.NotificationEnabledKey].(bool)
+	if !enabled {
+		return nil
+	}
+	if strings.TrimSpace(event.Kind) == "" {
+		return fmt.Errorf("notification kind is required")
+	}
+	channels, err := channelsForKind(event.Kind)
+	if err != nil {
+		return err
+	}
+	if len(channels) == 0 {
+		return nil
+	}
+	if digestOn, window := digestFrom(cfg); digestOn && digestibleKind(event.Kind) {
+		// Return before the window closes. A caller that sends servers one
+		// after another, such as the load alert loop, must join the same batch.
+		enqueueDigest(event, window)
+		return nil
+	}
+	return deliverPrepared(event, channels, template)
+}
+
+func deliverEvent(event models.EventMessage) error {
+	if event.Time.IsZero() {
+		event.Time = time.Now().UTC()
+	} else {
+		event.Time = event.Time.UTC()
+	}
+	cfg, template, err := notificationDeliverySettings()
+	if err != nil {
+		return err
+	}
+	enabled, _ := cfg[config.NotificationEnabledKey].(bool)
+	if !enabled {
+		return nil
+	}
+	if strings.TrimSpace(event.Kind) == "" {
+		return fmt.Errorf("notification kind is required")
+	}
+	channels, err := channelsForKind(event.Kind)
+	if err != nil {
+		return err
+	}
+	if len(channels) == 0 {
+		return nil
+	}
+	return deliverPrepared(event, channels, template)
+}
+
+func deliverPrepared(event models.EventMessage, channels []string, template string) error {
+	var failures []error
+	sent := 0
+	for _, name := range channels {
+		if err := deliverTo(name, event, template); err != nil {
+			failures = append(failures, fmt.Errorf("%s: %w", name, err))
+			writeSendAudit("", "", "error", "audit.event_fail", map[string]string{
+				"event": event.Event,
+				"error": name + ": " + err.Error(),
+			})
+			logger.Errorf("message-sender", "Failed to send %s via %s: %v", event.Event, name, err)
+			continue
+		}
+		sent++
+		writeSendAudit("", "", "info", "audit.event_ok", map[string]string{
+			"event":   event.Event,
+			"channel": name,
+		})
+	}
+	if sent == 0 {
+		return errors.Join(failures...)
+	}
+	return nil
+}
+
+// SendTestEventTo delivers a manual test to one channel.
+// The master notification switch and the route table do not apply.
+func SendTestEventTo(name string, event models.EventMessage) error {
+	name = strings.TrimSpace(name)
+	if name == "" || name == "none" || name == "empty" {
+		return fmt.Errorf("provider is required")
+	}
+	if _, ok := factory.GetConstructor(name); !ok {
+		return fmt.Errorf("message sender provider not found: %s", name)
+	}
+	if event.Time.IsZero() {
+		event.Time = time.Now().UTC()
+	} else {
+		event.Time = event.Time.UTC()
+	}
+	_, template, err := notificationDeliverySettings()
+	if err != nil {
+		template = "{{emoji}}{{emoji}}{{emoji}}\nEvent: {{event}}\nClients: {{client}}\nMessage: {{message}}\nTime: {{time}}"
+	}
+	if err := deliverTo(name, event, template); err != nil {
+		writeSendAudit("", "", "error", "audit.event_fail", map[string]string{
+			"event": event.Event,
+			"error": name + ": " + err.Error(),
+		})
+		return err
+	}
+	writeSendAudit("", "", "info", "audit.event_ok", map[string]string{
+		"event":   event.Event,
+		"channel": name,
+	})
+	return nil
+}
+
+func notificationDeliverySettings() (map[string]any, string, error) {
+	cfg, err := loadNotificationSettings(map[string]any{
+		config.NotificationEnabledKey:       false,
+		config.NotificationTemplateKey:      "{{emoji}}{{emoji}}{{emoji}}\nEvent: {{event}}\nClients: {{client}}\nMessage: {{message}}\nTime: {{time}}",
+		config.NotificationDigestEnabledKey: false,
+		config.NotificationDigestSecondsKey: DefaultDigestSeconds,
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	template, _ := cfg[config.NotificationTemplateKey].(string)
+	return cfg, template, nil
+}
+
+// SyncProviders loads every channel selected by the route table and drops the rest.
+func SyncProviders() error {
+	routes, err := config.GetAs[map[string][]string](config.NotificationRoutesKey)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		return err
+	}
+	needed := map[string]struct{}{}
+	for _, channels := range routes {
+		for _, name := range channels {
+			if name == "" {
+				continue
+			}
+			needed[name] = struct{}{}
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	for name, provider := range providers {
+		if _, ok := needed[name]; ok {
+			continue
+		}
+		if provider != nil {
+			_ = provider.Destroy()
+		}
+		delete(providers, name)
+	}
+	var errs []error
+	for name := range needed {
+		cfg, lookupErr := database.GetMessageSenderConfigByName(name)
+		if lookupErr != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", name, lookupErr))
+			continue
+		}
+		if err := loadProviderFromAdditionLocked(name, cfg.Addition); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func deliverTo(name string, event models.EventMessage, template string) error {
+	provider := providerByName(name)
+	if provider == nil {
+		cfg, err := database.GetMessageSenderConfigByName(name)
+		if err != nil {
+			return err
+		}
+		if err := LoadProvider(name, cfg.Addition); err != nil {
+			return err
+		}
+		provider = providerByName(name)
+	}
+	if provider == nil {
+		return fmt.Errorf("message sender %s is not loaded", name)
+	}
 	var err error
-	cfg, err := config.GetMany(map[string]any{
-		config.NotificationEnabledKey:  false,
-		config.NotificationTemplateKey: "{{emoji}}{{emoji}}{{emoji}}\nEvent: {{event}}\nClients: {{client}}\nMessage: {{message}}\nTime: {{time}}",
-	})
-	if err != nil {
+	if eventSender, ok := provider.(factory.IEventMessageSender); ok {
+		for range 3 {
+			err = eventSender.SendEvent(event)
+			if deliverySucceeded(err) {
+				return nil
+			}
+		}
 		return err
 	}
-	if !cfg[config.NotificationEnabledKey].(bool) {
-		return nil
+	message := parseTemplate(template, event)
+	for range 3 {
+		err = provider.SendTextMessage(message, event.Event)
+		if deliverySucceeded(err) {
+			return nil
+		}
 	}
-
-	method, err := config.GetAs[string](config.NotificationMethodKey, "none")
-	if err != nil {
-		return err
-	}
-	messageTemplate := cfg[config.NotificationTemplateKey].(string)
-	messageTemplate = parseTemplate(messageTemplate, event)
-
-	if method == "" || method == "none" {
-		return nil
-	}
-	err = CallNotificationChannel(context.Background(), method, Notification{
-		Event:   event,
-		Title:   fmt.Sprint(event.Event),
-		Message: messageTemplate,
-	})
-	if err == nil {
-		auditlog.Log(ip, actor, formatNotificationAudit("Notification sent", method, event, messageTemplate, nil), "info")
-		return nil
-	}
-	auditlog.Log(ip, actor, formatNotificationAudit("Failed to send notification", method, event, messageTemplate, err), "error")
 	return err
 }
 
-func formatNotificationAudit(action, channel string, event models.EventMessage, rendered string, sendErr error) string {
-	eventName := ""
-	if event.Event != nil {
-		eventName = strings.TrimSpace(fmt.Sprint(event.Event))
-	}
-	if eventName == "" {
-		eventName = "(empty)"
-	}
-	header := fmt.Sprintf("%s: event=%s, channel=%s", action, eventName, channel)
-	if len(event.Clients) > 0 {
-		if clientList := auditlog.JoinLabels(auditlog.FormatClients(event.Clients)); clientList != "" {
-			header += ", clients=" + clientList
-		}
-	}
-
-	details := make([]string, 0, 2)
-	if sendErr != nil {
-		details = append(details, "Error: "+sendErr.Error())
-	}
-	body := strings.TrimSpace(rendered)
-	if body == "" && event.Message != nil {
-		body = strings.TrimSpace(fmt.Sprint(event.Message))
-	}
-	if body != "" {
-		details = append(details, "Content:\n"+auditlog.Truncate(body, 2000))
-	}
-	return auditlog.JoinLines(header, details...)
+func deliverySucceeded(err error) bool {
+	return err == nil || err.Error() == "short response: \x00\x00\x00\x1a\x00\x00\x00"
 }
 
-// parseTemplate 通过反射解析 event 持有的结构体的所有字段，将模板中的 {{fieldName}}
-// 占位符替换为对应值（字段名小写，如 {{event}}、{{time}}、{{message}}、{{emoji}}）。
-// 为兼容旧模板，Clients 字段同时支持 {{client}}（旧）与 {{clients}}（新）两种占位符。
-// event 为非结构体（如 map 等）时原样返回模板。
-func parseTemplate(messageTemplate string, event any) string {
-	eventValue := reflect.ValueOf(event)
-	if eventValue.Kind() == reflect.Pointer {
-		eventValue = eventValue.Elem()
-	}
-	if eventValue.Kind() != reflect.Struct {
-		return messageTemplate
-	}
-	eventType := eventValue.Type()
-	result := messageTemplate
-	for i := 0; i < eventType.NumField(); i++ {
-		field := eventType.Field(i)
-		placeholder := "{{" + strings.ToLower(field.Name) + "}}"
-		value := formatTemplateField(field.Name, eventValue.Field(i))
-		result = strings.ReplaceAll(result, placeholder, value)
-		if field.Name == "Clients" {
-			result = strings.ReplaceAll(result, "{{client}}", value)
+func parseTemplate(messageTemplate string, event models.EventMessage) string {
+	// Aggregate client names. If Name is empty, fall back to UUID.
+	clientNames := make([]string, 0, len(event.Clients))
+	for _, c := range event.Clients {
+		name := c.Name
+		if strings.TrimSpace(name) == "" {
+			// fallback to UUID when name is not set
+			name = c.UUID
 		}
+		clientNames = append(clientNames, name)
+	}
+	joinedClients := strings.Join(clientNames, ", ")
+
+	replaceMap := map[string]string{
+		"{{event}}":   event.Event,
+		"{{client}}":  joinedClients,
+		"{{time}}":    event.Time.UTC().Format(time.RFC3339Nano),
+		"{{message}}": event.Message,
+		"{{emoji}}":   event.Emoji,
+	}
+	result := messageTemplate
+	for placeholder, value := range replaceMap {
+		result = strings.ReplaceAll(result, placeholder, value)
 	}
 	return result
-}
-
-// formatTemplateField 将事件字段格式化为模板占位符的值：
-// 字符串字段直接取值；any 字段取其实际值格式化；Clients 字段拼接客户端名称
-// （无名称时回退为 UUID）；Time 字段按服务器本地时区格式化为 RFC3339；其余类型返回空串。
-func formatTemplateField(fieldName string, v reflect.Value) string {
-	if v.Kind() == reflect.Interface {
-		if v.IsNil() {
-			return ""
-		}
-		return fmt.Sprint(v.Interface())
-	}
-	switch v.Kind() {
-	case reflect.String:
-		return v.String()
-	case reflect.Slice:
-		if fieldName == "Clients" {
-			clientNames := make([]string, 0, v.Len())
-			for i := 0; i < v.Len(); i++ {
-				clientValue := v.Index(i)
-				name := clientValue.FieldByName("Name").String()
-				if strings.TrimSpace(name) == "" {
-					name = clientValue.FieldByName("UUID").String()
-				}
-				clientNames = append(clientNames, name)
-			}
-			return strings.Join(clientNames, ", ")
-		}
-	case reflect.Struct:
-		if t, ok := v.Interface().(time.Time); ok {
-			return t.In(time.Local).Format("2006-01-02 15:04:05")
-		}
-	}
-	return ""
 }

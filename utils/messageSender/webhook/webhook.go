@@ -2,7 +2,6 @@ package webhook
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,28 +10,36 @@ import (
 	"strings"
 	"time"
 
-	"github.com/komari-monitor/komari/utils/messageSender"
-	"github.com/komari-monitor/komari/utils/messageSender/outboundhttp"
+	"github.com/nuomiiiii/lite/utils/messageSender/factory"
+	"github.com/nuomiiiii/lite/utils/messageSender/outboundhttp"
 )
 
 type WebhookSender struct {
 	Addition
 }
 
-func (w *WebhookSender) Unload() error {
+func (w *WebhookSender) GetName() string {
+	return "webhook"
+}
+
+func (w *WebhookSender) GetConfiguration() factory.Configuration {
+	return &w.Addition
+}
+
+func (w *WebhookSender) Init() error {
 	return nil
 }
 
-func (w *WebhookSender) Send(_ context.Context, notification messageSender.Notification, config map[string]any) error {
-	var addition Addition
-	if err := messageSender.DecodeConfiguration(config, &addition); err != nil {
-		return err
-	}
-	if addition.URL == "" {
+func (w *WebhookSender) Destroy() error {
+	return nil
+}
+
+func (w *WebhookSender) SendTextMessage(message, title string) error {
+	if w.Addition.URL == "" {
 		return fmt.Errorf("webhook URL is not configured")
 	}
 
-	method := strings.ToUpper(addition.Method)
+	method := strings.ToUpper(w.Addition.Method)
 	if method == "" {
 		method = "GET" // 默认使用 GET
 	}
@@ -44,9 +51,9 @@ func (w *WebhookSender) Send(_ context.Context, notification messageSender.Notif
 
 	switch method {
 	case "POST":
-		req, err = w.createPOSTRequest(addition, notification.Message, notification.Title)
+		req, err = w.createPOSTRequest(message, title)
 	case "GET":
-		req, err = w.createGETRequest(addition, notification.Message, notification.Title)
+		req, err = w.createGETRequest(message, title)
 	default:
 		return fmt.Errorf("unsupported HTTP method: %s", method)
 	}
@@ -56,9 +63,9 @@ func (w *WebhookSender) Send(_ context.Context, notification messageSender.Notif
 	}
 
 	// 解析并设置自定义头部
-	if addition.Headers != "" {
+	if w.Addition.Headers != "" {
 		var headers map[string]string
-		if err := json.Unmarshal([]byte(addition.Headers), &headers); err == nil {
+		if err := json.Unmarshal([]byte(w.Addition.Headers), &headers); err == nil {
 			for key, value := range headers {
 				req.Header.Set(key, value)
 			}
@@ -66,8 +73,8 @@ func (w *WebhookSender) Send(_ context.Context, notification messageSender.Notif
 	}
 
 	// 设置基本认证
-	if addition.Username != "" && addition.Password != "" {
-		req.SetBasicAuth(addition.Username, addition.Password)
+	if w.Addition.Username != "" && w.Addition.Password != "" {
+		req.SetBasicAuth(w.Addition.Username, w.Addition.Password)
 	}
 
 	resp, err := client.Do(req)
@@ -84,8 +91,8 @@ func (w *WebhookSender) Send(_ context.Context, notification messageSender.Notif
 	return nil
 }
 
-func (w *WebhookSender) createPOSTRequest(addition Addition, message, title string) (*http.Request, error) {
-	contentType := addition.ContentType
+func (w *WebhookSender) createPOSTRequest(message, title string) (*http.Request, error) {
+	contentType := w.Addition.ContentType
 	if contentType == "" {
 		contentType = "application/json"
 	}
@@ -93,12 +100,12 @@ func (w *WebhookSender) createPOSTRequest(addition Addition, message, title stri
 	// 用户自定义模板，按 Content-Type 决定如何替换占位符
 	var body string
 	if isJSONContentType(contentType) {
-		body = w.replaceTemplateJSON(addition.Body, message, title)
+		body = w.replaceTemplateJSON(w.Addition.Body, message, title)
 	} else {
-		body = w.replaceTemplate(addition.Body, message, title)
+		body = w.replaceTemplate(w.Addition.Body, message, title)
 	}
 
-	req, err := http.NewRequest("POST", addition.URL, bytes.NewBufferString(body))
+	req, err := http.NewRequest("POST", w.Addition.URL, bytes.NewBufferString(body))
 	if err != nil {
 		return nil, err
 	}
@@ -107,8 +114,8 @@ func (w *WebhookSender) createPOSTRequest(addition Addition, message, title stri
 	return req, nil
 }
 
-func (w *WebhookSender) createGETRequest(addition Addition, message, title string) (*http.Request, error) {
-	URL := w.replaceTemplate(addition.URL, message, title)
+func (w *WebhookSender) createGETRequest(message, title string) (*http.Request, error) {
+	URL := w.replaceTemplate(w.Addition.URL, message, title)
 	u, err := url.Parse(URL)
 	if err != nil {
 		return nil, fmt.Errorf("invalid URL: %v", err)
@@ -121,12 +128,6 @@ func (w *WebhookSender) createGETRequest(addition Addition, message, title strin
 
 	return req, nil
 }
-
-func Register() error {
-	return messageSender.RegisterNotificationChannel("webhook", messageSender.ManagedConfiguration("Webhook", Addition{}), &WebhookSender{})
-}
-
-var _ messageSender.NotificationChannel = (*WebhookSender)(nil)
 
 // replaceTemplate 替换模板中的 {{message}} 和 {{title}} 占位符（不做转义）
 func (w *WebhookSender) replaceTemplate(template, message, title string) string {

@@ -1,18 +1,15 @@
 package api
 
 import (
-	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"strings"
-	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
-	"github.com/komari-monitor/komari/internal/config"
-	"github.com/komari-monitor/komari/web/connection"
-	"github.com/komari-monitor/komari/web/security"
+	"github.com/nuomiiiii/lite/pkg/config"
+	"github.com/nuomiiiii/lite/web/security"
 )
 
 type WebSocketUpgradeOption func(*websocket.Upgrader)
@@ -23,6 +20,22 @@ func IsWebSocketUpgrade(c *gin.Context) bool {
 
 func EnableWebSocketCompression(upgrader *websocket.Upgrader) {
 	upgrader.EnableCompression = true
+}
+
+// RequireRemoteBrowserOrigin keeps normal same-origin enforcement while
+// accepting opaque origins used by some installed mobile web apps. The remote
+// endpoint additionally requires an administrator cookie and a single-use,
+// high-entropy browser ticket before it can attach to a session.
+func RequireRemoteBrowserOrigin(upgrader *websocket.Upgrader) {
+	upgrader.CheckOrigin = func(r *http.Request) bool {
+		return security.RemoteOriginAllowed(r)
+	}
+}
+
+func AllowAgentWebSocket(upgrader *websocket.Upgrader) {
+	upgrader.CheckOrigin = func(r *http.Request) bool {
+		return r.Header.Get("Origin") == ""
+	}
 }
 
 func UpgradeWebSocket(c *gin.Context, options ...WebSocketUpgradeOption) (*websocket.Conn, error) {
@@ -38,45 +51,9 @@ func UpgradeWebSocket(c *gin.Context, options ...WebSocketUpgradeOption) (*webso
 	return upgrader.Upgrade(c.Writer, c.Request, nil)
 }
 
-// UpgradeSafeConn upgrades the request to a WebSocket and attaches the
-// process-wide plugin frame interceptor (when one is wired). A plugin
-// wsConnect hook may deny the connection: the peer receives a
-// policy-violation close frame and the caller gets an error.
-func UpgradeSafeConn(c *gin.Context, options ...WebSocketUpgradeOption) (*connection.SafeConn, error) {
-	unsafeConn, err := UpgradeWebSocket(c, options...)
-	if err != nil {
-		return nil, err
-	}
-	interceptor := connection.Interceptor()
-	if interceptor == nil {
-		return connection.NewSafeConn(unsafeConn), nil
-	}
-	sc := connection.NewSafeConn(unsafeConn)
-	info := &connection.ConnInfo{
-		ID:        sc.ID,
-		Path:      c.Request.URL.Path,
-		RemoteIP:  c.ClientIP(),
-		UserAgent: c.Request.UserAgent(),
-	}
-	if clientUUID, ok := c.Get("client_uuid"); ok {
-		if s, ok := clientUUID.(string); ok {
-			info.ClientUUID = s
-		}
-	}
-	if deny, reason := interceptor.OnConnect(info); deny {
-		_ = unsafeConn.WriteControl(websocket.CloseMessage,
-			websocket.FormatCloseMessage(websocket.ClosePolicyViolation, reason),
-			time.Now().Add(time.Second))
-		_ = unsafeConn.Close()
-		return nil, errors.New("websocket connection denied by plugin")
-	}
-	sc.SetInterceptor(info, interceptor)
-	return sc, nil
-}
-
 func CheckWebSocketOrigin(r *http.Request) bool {
 	origin := r.Header.Get("Origin")
-	if strings.EqualFold(os.Getenv("KOMARI_WS_DISABLE_ORIGIN"), "true") {
+	if strings.EqualFold(os.Getenv("LITE_WS_DISABLE_ORIGIN"), "true") {
 		return true
 	}
 	if security.IsAPIKeyRequest(r) {
@@ -92,7 +69,7 @@ func CheckWebSocketOrigin(r *http.Request) bool {
 	if origin == "" {
 		return false
 	}
-	if security.OriginMatchesHost(origin, r.Host) {
+	if security.OriginMatchesRequest(origin, r) {
 		return true
 	}
 	allowlist, _ := config.GetAs[string](config.WsAllowedOriginsKey, "")

@@ -2,6 +2,7 @@ package admin
 
 import (
 	"archive/zip"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,59 +11,98 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/komari-monitor/komari/database/auditlog"
-	"github.com/komari-monitor/komari/database/dbcore"
-	"github.com/komari-monitor/komari/database/models"
-	"github.com/komari-monitor/komari/internal/config"
-	"github.com/komari-monitor/komari/web/api"
-	"github.com/komari-monitor/komari/web/public"
+	"github.com/nuomiiiii/lite/database/dbcore"
+	"github.com/nuomiiiii/lite/database/models"
+	"github.com/nuomiiiii/lite/pkg/config"
+	"github.com/nuomiiiii/lite/pkg/themehttp"
+	"github.com/nuomiiiii/lite/pkg/thememanifest"
+	logger "github.com/nuomiiiii/lite/utils/log"
+	"github.com/nuomiiiii/lite/web/api"
+	"github.com/nuomiiiii/lite/web/public"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 const (
 	maxThemeArchiveFiles  = 10000
+	maxThemeArchiveSize   = themehttp.MaxArchive
 	maxThemeFileSize      = 128 << 20
 	maxThemeExtractedSize = 512 << 20
 	maxThemeManifestSize  = 1 << 20
 )
 
+var (
+	themeMutationMu         sync.Mutex
+	errThemeArchiveTooLarge = errors.New("theme archive too large")
+)
+
+func installedThemes() ([]models.Theme, error) {
+	entries, err := os.ReadDir("./data/theme")
+	if os.IsNotExist(err) {
+		return []models.Theme{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	themes := make([]models.Theme, 0, len(entries))
+	for _, entry := range entries {
+		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") || !public.IsLocalThemeUsable(entry.Name()) {
+			continue
+		}
+		themePath, ok := thememanifest.FindInDir(filepath.Join("./data/theme", entry.Name()))
+		if !ok {
+			continue
+		}
+		theme, err := loadThemeConfig(themePath)
+		if err != nil || theme.Short != entry.Name() || !isValidThemeShort(theme.Short) {
+			continue
+		}
+		themes = append(themes, theme)
+	}
+	sort.Slice(themes, func(i, j int) bool {
+		priority := func(short string) int {
+			if short == public.DefaultTheme {
+				return 0
+			}
+			return 1
+		}
+		left, right := priority(themes[i].Short), priority(themes[j].Short)
+		if left != right {
+			return left < right
+		}
+		return themes[i].Short < themes[j].Short
+	})
+	return themes, nil
+}
+
+func themeDeletionFallback(themes []models.Theme, target string) (bool, string) {
+	found := false
+	fallback := ""
+	for _, theme := range themes {
+		if theme.Short == target {
+			found = true
+			continue
+		}
+		if fallback == "" {
+			fallback = theme.Short
+		}
+	}
+	return found, fallback
+}
+
 // ListThemes 列出所有主题
 func ListThemes(c *gin.Context) {
-	dataDir := "./data/theme"
-
-	// 确保主题目录存在
-	if _, err := os.Stat(dataDir); os.IsNotExist(err) {
-		api.RespondSuccess(c, []models.Theme{})
-		return
-	}
-
-	entries, err := os.ReadDir(dataDir)
+	themes, err := installedThemes()
 	if err != nil {
 		api.RespondError(c, http.StatusInternalServerError, "读取主题目录失败: "+err.Error())
 		return
 	}
-
-	var themes []models.Theme
-	defaultTheme, err := public.PublicFS.ReadFile("defaultTheme/komari-theme.json")
-	if err == nil {
-		dt := models.Theme{}
-		err := json.Unmarshal(defaultTheme, &dt)
-		if err == nil {
-			themes = append(themes, dt)
-		}
-
-	}
-	for _, entry := range entries {
-		if entry.IsDir() {
-			themeConfigPath := filepath.Join(dataDir, entry.Name(), "komari-theme.json")
-			if themeInfo, err := loadThemeConfig(themeConfigPath); err == nil {
-				themes = append(themes, themeInfo)
-			}
-		}
-	}
-
 	api.RespondSuccess(c, themes)
 }
 
@@ -77,57 +117,103 @@ func DeleteTheme(c *gin.Context) {
 		return
 	}
 
-	if req.Short == "default" {
-		api.RespondError(c, http.StatusBadRequest, "默认主题不能删除")
-		return
-	}
-
 	// 校验主题短名称，防止路径穿越（如 ../）导致删除工作目录外的任意文件
-	if !isValidMarketShort(req.Short) {
+	if !isValidThemeShort(req.Short) {
 		api.RespondError(c, http.StatusBadRequest, "无效的主题名称")
 		return
 	}
 
-	themeDir := filepath.Join("./data/theme", req.Short)
+	themeMutationMu.Lock()
+	defer themeMutationMu.Unlock()
 
-	// 检查主题是否存在
-	if _, err := os.Stat(themeDir); os.IsNotExist(err) {
+	themes, err := installedThemes()
+	if err != nil {
+		api.RespondError(c, http.StatusInternalServerError, "读取主题目录失败: "+err.Error())
+		return
+	}
+	found, fallback := themeDeletionFallback(themes, req.Short)
+	if !found {
 		api.RespondError(c, http.StatusNotFound, "主题不存在")
 		return
 	}
+	if fallback == "" {
+		api.RespondError(c, http.StatusConflict, "至少需要保留一个可用主题")
+		return
+	}
 
-	// 删除主题目录
-	if err := os.RemoveAll(themeDir); err != nil {
+	currentTheme, _ := config.GetAs[string](config.ThemeKey, public.DefaultTheme)
+	if err := deleteInstalledTheme(dbcore.GetDBInstance(), req.Short, currentTheme, fallback); err != nil {
 		api.RespondError(c, http.StatusInternalServerError, "删除主题失败: "+err.Error())
 		return
 	}
 
-	auditlog.Log(c.ClientIP(), c.GetString("uuid"), "Delete theme: short="+req.Short, "warn")
-	api.RespondSuccessMessage(c, "主题删除成功", nil)
+	api.RespondSuccessMessage(c, "主题删除成功", gin.H{"theme": fallback})
+}
+
+func deleteInstalledTheme(db *gorm.DB, short, currentTheme, fallback string) error {
+	themeDir := filepath.Join("./data/theme", short)
+	tombstone, err := os.MkdirTemp("./data/theme", ".deleted-"+short+"-")
+	if err != nil {
+		return fmt.Errorf("prepare theme tombstone: %w", err)
+	}
+	_ = os.Remove(tombstone)
+	if err := os.Rename(themeDir, tombstone); err != nil {
+		return fmt.Errorf("move theme to tombstone: %w", err)
+	}
+	dbErr := db.Transaction(func(tx *gorm.DB) error {
+		if currentTheme == short {
+			value, err := json.Marshal(fallback)
+			if err != nil {
+				return err
+			}
+			item := config.ConfigItem{Key: config.ThemeKey, Value: string(value)}
+			if err := tx.Clauses(clause.OnConflict{
+				Columns: []clause.Column{{Name: "key"}}, DoUpdates: clause.AssignmentColumns([]string{"value"}),
+			}).Create(&item).Error; err != nil {
+				return fmt.Errorf("switch to fallback theme: %w", err)
+			}
+		}
+		if err := tx.Where("short = ?", short).Delete(&models.ThemeConfiguration{}).Error; err != nil {
+			return fmt.Errorf("delete theme configuration: %w", err)
+		}
+		return nil
+	})
+	if dbErr != nil {
+		if restoreErr := os.Rename(tombstone, themeDir); restoreErr != nil {
+			return errors.Join(dbErr, fmt.Errorf("restore theme directory after database rollback: %w", restoreErr))
+		}
+		return dbErr
+	}
+	if currentTheme == short {
+		_ = config.Set(config.ThemeKey, fallback)
+	}
+	if err := os.RemoveAll(tombstone); err != nil {
+		logger.Errorf("theme", "Theme %s was deleted but its hidden tombstone could not be removed: %v", short, err)
+	}
+	return nil
 }
 
 // SetTheme 设置主题
 func SetTheme(c *gin.Context) {
+	if strings.EqualFold(strings.TrimSpace(c.GetHeader("Sec-Fetch-Site")), "cross-site") {
+		api.RespondError(c, http.StatusForbidden, "Cross-site request is not allowed")
+		return
+	}
 	themeName := c.Query("theme")
 	if themeName == "" {
 		api.RespondError(c, http.StatusBadRequest, "主题名称不能为空")
 		return
 	}
 
-	// 如果不是default主题，检查主题是否存在
-	if themeName != "default" {
-		// 校验主题名称，防止路径穿越（如 ../）访问工作目录外的文件
-		if !isValidMarketShort(themeName) {
-			api.RespondError(c, http.StatusBadRequest, "无效的主题名称")
-			return
-		}
-		themeDir := filepath.Join("./data/theme", themeName)
-		themeConfigPath := filepath.Join(themeDir, "komari-theme.json")
-
-		if _, err := os.Stat(themeConfigPath); os.IsNotExist(err) {
-			api.RespondError(c, http.StatusNotFound, "主题不存在")
-			return
-		}
+	if !isValidThemeShort(themeName) {
+		api.RespondError(c, http.StatusBadRequest, "无效的主题名称")
+		return
+	}
+	themeMutationMu.Lock()
+	defer themeMutationMu.Unlock()
+	if !public.IsLocalThemeUsable(themeName) {
+		api.RespondError(c, http.StatusNotFound, "主题不存在或不可用")
+		return
 	}
 
 	if err := config.Set("theme", themeName); err != nil {
@@ -135,12 +221,14 @@ func SetTheme(c *gin.Context) {
 		return
 	}
 
-	auditlog.Log(c.ClientIP(), c.GetString("uuid"), "Set active theme: theme="+themeName, "info")
 	api.RespondSuccessMessage(c, "主题设置成功", gin.H{"theme": themeName})
 }
 
 // extractAndValidateTheme 解压并验证主题
 func extractAndValidateTheme(zipPath string) (models.Theme, error) {
+	themeMutationMu.Lock()
+	defer themeMutationMu.Unlock()
+
 	var themeInfo models.Theme
 
 	// 打开ZIP文件
@@ -154,17 +242,9 @@ func extractAndValidateTheme(zipPath string) (models.Theme, error) {
 		return themeInfo, err
 	}
 
-	// 查找komari-theme.json文件
-	var themeConfigFile *zip.File
-	for _, f := range r.File {
-		if f.Name == "komari-theme.json" {
-			themeConfigFile = f
-			break
-		}
-	}
-
+	themeConfigFile := zipThemeManifest(r.File)
 	if themeConfigFile == nil {
-		return themeInfo, fmt.Errorf("主题配置文件 komari-theme.json 不存在")
+		return themeInfo, fmt.Errorf("%s", thememanifest.MissingMessage())
 	}
 
 	// 读取主题配置
@@ -186,44 +266,49 @@ func extractAndValidateTheme(zipPath string) (models.Theme, error) {
 		return themeInfo, fmt.Errorf("主题配置格式错误: %v", err)
 	}
 
-	if err := validateThemeManifest(themeInfo); err != nil {
+	// 验证必填字段
+	if !models.IsLocalizedText(themeInfo.Name) || themeInfo.Short == "" {
+		return themeInfo, fmt.Errorf("主题配置缺少必填字段（name、short）")
+	}
+
+	// 验证Short字段格式（只允许字母、数字、下划线、连字符）
+	if !isValidThemeShort(themeInfo.Short) {
+		return themeInfo, fmt.Errorf("主题short字段格式无效，只允许字母、数字、下划线和连字符")
+	}
+
+	if err := themeInfo.ValidateConfiguration(); err != nil {
 		return themeInfo, err
 	}
 
-	// 创建主题目录
-	themeDir := filepath.Join("./data/theme", themeInfo.Short)
-
-	// 如果目录已存在，先删除
-	if _, err := os.Stat(themeDir); err == nil {
-		if err := os.RemoveAll(themeDir); err != nil {
-			return themeInfo, fmt.Errorf("删除原有主题失败: %v", err)
-		}
-	}
-
-	if err := os.MkdirAll(themeDir, 0755); err != nil {
+	themesDir := "./data/theme"
+	if err := os.MkdirAll(themesDir, 0755); err != nil {
 		return themeInfo, fmt.Errorf("创建主题目录失败: %v", err)
 	}
+	stageDir, err := os.MkdirTemp(themesDir, ".stage-"+themeInfo.Short+"-")
+	if err != nil {
+		return themeInfo, fmt.Errorf("创建主题暂存目录失败: %v", err)
+	}
+	defer os.RemoveAll(stageDir)
 
-	// 解压文件到主题目录
+	hasIndex := false
 	for _, f := range r.File {
-		path := filepath.Join(themeDir, f.Name)
-
-		// 安全检查，防止路径遍历攻击
-		if !strings.HasPrefix(path, filepath.Clean(themeDir)+string(os.PathSeparator)) {
-			continue
+		cleanName := zipEntryCleanName(f.Name)
+		if cleanName == "." || filepath.IsAbs(cleanName) || cleanName == ".." || strings.HasPrefix(cleanName, ".."+string(os.PathSeparator)) {
+			return themeInfo, fmt.Errorf("主题文件包含不安全路径: %s", f.Name)
+		}
+		targetPath := filepath.Join(stageDir, cleanName)
+		if cleanName == filepath.Join("dist", "index.html") {
+			hasIndex = true
 		}
 
 		if f.FileInfo().IsDir() {
-			// Always create directories with 0755. Theme archives are often
-			// built on systems where directory entries end up with 0664 (no
-			// execute bit); reusing that mode makes the directory unreadable
-			// and every subsequent file write inside it fails with EACCES.
-			os.MkdirAll(path, 0o755)
+			if err := os.MkdirAll(targetPath, 0755); err != nil {
+				return themeInfo, fmt.Errorf("创建目录失败: %v", err)
+			}
 			continue
 		}
 
-		// 创建目录
-		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(targetPath), 0755); err != nil {
 			return themeInfo, fmt.Errorf("创建目录失败: %v", err)
 		}
 
@@ -233,7 +318,7 @@ func extractAndValidateTheme(zipPath string) (models.Theme, error) {
 			return themeInfo, fmt.Errorf("打开压缩文件失败: %v", err)
 		}
 
-		outFile, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, f.FileInfo().Mode())
+		outFile, err := os.OpenFile(targetPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0644)
 		if err != nil {
 			rc.Close()
 			return themeInfo, fmt.Errorf("创建文件失败: %v", err)
@@ -247,6 +332,36 @@ func extractAndValidateTheme(zipPath string) (models.Theme, error) {
 			return themeInfo, fmt.Errorf("解压文件失败: %v", err)
 		}
 	}
+	if !hasIndex {
+		return themeInfo, errors.New("主题缺少 dist/index.html")
+	}
+
+	themeDir := filepath.Join(themesDir, themeInfo.Short)
+	backupDir, err := os.MkdirTemp(themesDir, ".previous-"+themeInfo.Short+"-")
+	if err != nil {
+		return themeInfo, fmt.Errorf("创建主题回滚目录失败: %v", err)
+	}
+	_ = os.Remove(backupDir)
+	hadPrevious := false
+	if _, err := os.Stat(themeDir); err == nil {
+		if err := os.Rename(themeDir, backupDir); err != nil {
+			return themeInfo, fmt.Errorf("暂存原有主题失败: %v", err)
+		}
+		hadPrevious = true
+	}
+	if err := os.Rename(stageDir, themeDir); err != nil {
+		if hadPrevious {
+			_ = os.Rename(backupDir, themeDir)
+		}
+		return themeInfo, fmt.Errorf("启用新主题失败: %v", err)
+	}
+	if hadPrevious {
+		_ = os.RemoveAll(backupDir)
+	}
+
+	go func(short, preview string) {
+		_ = public.EnsureThemePreviewCard(short, preview)
+	}(themeInfo.Short, themeInfo.Preview)
 
 	return themeInfo, nil
 }
@@ -271,6 +386,31 @@ func validateThemeArchive(files []*zip.File) error {
 	return nil
 }
 
+// zipEntryCleanName treats Windows zip paths (dist\index.html) as POSIX
+// paths so Linux Docker can install themes packed by Compress-Archive.
+func zipEntryCleanName(name string) string {
+	return filepath.Clean(filepath.FromSlash(strings.ReplaceAll(name, `\`, "/")))
+}
+
+func zipThemeManifest(files []*zip.File) *zip.File {
+	var primary, legacy *zip.File
+	for _, file := range files {
+		if file.FileInfo().IsDir() {
+			continue
+		}
+		switch thememanifest.RootName(file.Name) {
+		case thememanifest.File:
+			primary = file
+		case thememanifest.LegacyFile:
+			legacy = file
+		}
+	}
+	if primary != nil {
+		return primary
+	}
+	return legacy
+}
+
 // loadThemeConfig 加载主题配置
 func loadThemeConfig(configPath string) (models.Theme, error) {
 	var themeInfo models.Theme
@@ -287,19 +427,8 @@ func loadThemeConfig(configPath string) (models.Theme, error) {
 	return themeInfo, nil
 }
 
-func validateThemeManifest(themeInfo models.Theme) error {
-	if !models.IsLocalizedText(themeInfo.Name) || themeInfo.Short == "" {
-		return fmt.Errorf("主题配置缺少必填字段（name、short）")
-	}
-	if !isValidMarketShort(themeInfo.Short) {
-		return fmt.Errorf("主题short字段格式无效，只允许字母、数字、下划线和连字符")
-	}
-	return themeInfo.ValidateConfiguration()
-}
-
-// isValidMarketShort validates a market entry short name (shared by the
-// theme and plugin markets).
-func isValidMarketShort(short string) bool {
+// isValidThemeShort 验证主题short字段格式
+func isValidThemeShort(short string) bool {
 	if short == "" || short == "default" {
 		return false
 	}
@@ -314,61 +443,106 @@ func isValidMarketShort(short string) bool {
 	return true
 }
 
-func downloadThemeFromURL(rawURL string) ([]byte, error) {
-	return DownloadMarketURL(rawURL, marketDownloadMaxBytes)
+func themeFetchError(err error) error {
+	switch {
+	case errors.Is(err, themehttp.ErrInvalidURL):
+		return errors.New("无效的下载地址")
+	case errors.Is(err, themehttp.ErrUnsupportedScheme):
+		return errors.New("仅支持 HTTP 和 HTTPS 地址")
+	case errors.Is(err, themehttp.ErrPrivateAddress):
+		return errors.New("不允许访问私有或保留地址")
+	case errors.Is(err, themehttp.ErrDNS):
+		return errors.New("无法解析下载地址")
+	case errors.Is(err, themehttp.ErrRedirect), errors.Is(err, themehttp.ErrTooManyRedirects):
+		return errors.New("下载跳转被拒绝")
+	case errors.Is(err, themehttp.ErrTimeout):
+		return errors.New("下载超时")
+	case errors.Is(err, themehttp.ErrHTTPStatus):
+		return fmt.Errorf("下载失败: %v", err)
+	case errors.Is(err, themehttp.ErrEmpty):
+		return errors.New("下载的主题文件为空")
+	case errors.Is(err, themehttp.ErrTooLarge):
+		return fmt.Errorf("%w: 主题压缩包超过 %d 字节限制", errThemeArchiveTooLarge, themehttp.MaxArchive)
+	case errors.Is(err, themehttp.ErrTempFile):
+		return errors.New("保存临时文件失败")
+	default:
+		return err
+	}
 }
 
-// getGitHubReleaseDownloadURL 从GitHub API获取最新release的下载链接
-// 该函数通过GitHub API获取指定仓库最新release的资源下载链接
-// 参考API: https://api.github.com/repos/{owner}/{repo}/releases/latest
-// 参数:
-//   - owner: GitHub仓库所有者
-//   - repo: GitHub仓库名称
-//
-// 返回:
-//   - 最新release的第一个资源的下载链接
-//   - 错误信息（如果有）
-func getGitHubReleaseDownloadURL(owner, repo string) (string, error) {
-	if owner == "" || repo == "" {
-		return "", errors.New("GitHub仓库所有者和仓库名称不能为空")
-	}
-
-	// 构建GitHub API URL
-	// 使用GitHub API获取最新release信息
-	apiURL := fmt.Sprintf("https://api.github.com/repos/%s/%s/releases/latest", owner, repo)
-
-	// 发送HTTP GET请求
-	resp, err := http.Get(apiURL)
+func downloadThemeArchive(rawURL string) (string, error) {
+	rawURL = applyThemeGitHubProxy(rawURL)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	path, _, err := themehttp.DownloadFile(ctx, rawURL, themehttp.MaxArchive, "lite-theme")
 	if err != nil {
-		return "", fmt.Errorf("获取GitHub release信息失败: %v", err)
+		return "", themeFetchError(err)
 	}
-	defer resp.Body.Close()
+	return path, nil
+}
 
-	// 检查响应状态码
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("获取GitHub release信息失败，HTTP状态码: %d", resp.StatusCode)
+func fetchThemeJSON(rawURL string, maxBytes int64) ([]byte, error) {
+	return fetchThemeBytes(rawURL, maxBytes, nil)
+}
+
+func fetchThemeBytes(rawURL string, maxBytes int64, header http.Header) ([]byte, error) {
+	rawURL = applyThemeGitHubProxy(rawURL)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	var (
+		data []byte
+		err  error
+	)
+	if header == nil {
+		data, err = themehttp.DownloadBytes(ctx, rawURL, maxBytes)
+	} else {
+		data, err = themehttp.DownloadBytesHeader(ctx, rawURL, maxBytes, header)
+	}
+	if err != nil {
+		if errors.Is(err, themehttp.ErrTooLarge) {
+			return nil, errors.New("响应超过大小限制")
+		}
+		return nil, themeFetchError(err)
+	}
+	return data, nil
+}
+
+// getGitHubReleaseDownloadURL 从 GitHub 仓库页获取最新 release 的下载链接。
+// 走 github.com（可被常见 gh-proxy 转发），不请求 api.github.com。
+func getGitHubReleaseDownloadURL(owner, repo string) (string, error) {
+	release, err := getGitHubLatestRelease(owner, repo)
+	if err != nil {
+		return "", err
+	}
+	return release.DownloadURL, nil
+}
+
+type gitHubLatestRelease struct {
+	TagName     string
+	DownloadURL string
+}
+
+func getGitHubLatestRelease(owner, repo string) (gitHubLatestRelease, error) {
+	if owner == "" || repo == "" {
+		return gitHubLatestRelease{}, errors.New("GitHub仓库所有者和仓库名称不能为空")
 	}
 
-	// 解析JSON响应
-	// GitHub API返回的JSON包含assets数组，每个asset包含browser_download_url字段
-	var releaseInfo struct {
-		Assets []struct {
-			BrowserDownloadURL string `json:"browser_download_url"`
-		} `json:"assets"`
+	tagName, downloadURL, err := themehttp.ResolveGitHubLatestRelease(owner, repo, func(rawURL string, header http.Header) ([]byte, error) {
+		return fetchThemeBytes(rawURL, themehttp.MaxGitHubJSON, header)
+	})
+	if err != nil {
+		if errors.Is(err, themehttp.ErrNoReleaseAssets) {
+			return gitHubLatestRelease{}, errors.New("GitHub release中没有可下载的资源")
+		}
+		return gitHubLatestRelease{}, fmt.Errorf("获取GitHub release信息失败: %v", err)
 	}
-
-	if err := json.NewDecoder(resp.Body).Decode(&releaseInfo); err != nil {
-		return "", fmt.Errorf("解析GitHub API响应失败: %v", err)
+	if downloadURL == "" {
+		return gitHubLatestRelease{}, errors.New("GitHub release中没有可下载的资源")
 	}
-
-	// 检查是否有可下载的资源
-	if len(releaseInfo.Assets) == 0 {
-		return "", errors.New("GitHub release中没有可下载的资源")
-	}
-
-	// 返回第一个资源的下载链接
-	// 相当于shell命令: curl -s https://api.github.com/repos/owner/repo/releases/latest | jq -r ".assets[0].browser_download_url"
-	return releaseInfo.Assets[0].BrowserDownloadURL, nil
+	return gitHubLatestRelease{
+		TagName:     tagName,
+		DownloadURL: downloadURL,
+	}, nil
 }
 
 // isGitHubRepoURL 检查URL是否是GitHub仓库地址
@@ -441,16 +615,15 @@ func UpdateTheme(c *gin.Context) {
 	}
 
 	// 校验主题短名称，防止路径穿越（如 ../）访问工作目录外的文件
-	if !isValidMarketShort(req.Short) {
+	if !isValidThemeShort(req.Short) {
 		api.RespondError(c, http.StatusBadRequest, "无效的主题名称")
 		return
 	}
 
 	// 检查主题是否存在
 	themeDir := filepath.Join("./data/theme", req.Short)
-	themeConfigPath := filepath.Join(themeDir, "komari-theme.json")
-
-	if _, err := os.Stat(themeConfigPath); os.IsNotExist(err) {
+	themeConfigPath, ok := thememanifest.FindInDir(themeDir)
+	if !ok {
 		api.RespondError(c, http.StatusNotFound, "主题不存在")
 		return
 	}
@@ -464,149 +637,98 @@ func UpdateTheme(c *gin.Context) {
 
 	// 方式1和方式4: 尝试从原始URL下载主题
 	// 如果原始URL是GitHub仓库地址，则自动获取最新release
-	var themeData []byte
-	// 不保存下载链接，更新后由主题覆盖
-	//var downloadURL string
-	// var err2 error
+	var themeFile string
+	defer func() {
+		if themeFile != "" {
+			_ = os.Remove(themeFile)
+		}
+	}()
+	tryDownload := func(rawURL string) bool {
+		path, err := downloadThemeArchive(rawURL)
+		if err != nil {
+			return false
+		}
+		if themeFile != "" {
+			_ = os.Remove(themeFile)
+		}
+		themeFile = path
+		return true
+	}
 
 	if themeInfo.URL != "" {
-		// 检查原始URL是否是GitHub仓库地址
-		// 例如: https://github.com/owner/repo
 		isGitHub, owner, repo := isGitHubRepoURL(themeInfo.URL)
 		if isGitHub {
-			// 方式4: 如果原始URL是GitHub仓库地址，自动获取最新release
-			// 这是本次需求的核心功能：当主题文件中现有的url地址如果是github仓库的路径，则直接引用该url地址去下载最新的release
 			gitHubURL, err := getGitHubReleaseDownloadURL(owner, repo)
 			if err == nil {
-				// 使用获取到的GitHub release下载链接下载主题
-				themeData, _ = downloadThemeFromURL(gitHubURL)
-				//if err2 == nil {
-				// 注意：这里我们保存的是release的下载链接，而不是GitHub仓库地址
-				// 这样做是为了在下载成功后，将这个具体的release下载链接保存到主题配置中
-				// 但在下次更新时，我们仍然会检测到这是一个GitHub仓库，并获取最新的release
-				// downloadURL = gitHubURL
-				//}
+				_ = tryDownload(gitHubURL)
 			}
 		} else {
-			// 原始URL不是GitHub仓库地址，直接尝试下载（方式1）
-			themeData, _ = downloadThemeFromURL(themeInfo.URL)
-			//if err2 == nil {
-			// downloadURL = themeInfo.URL
-			//}
+			_ = tryDownload(themeInfo.URL)
 		}
 	}
 
-	// 如果原始URL下载失败，尝试其他方式下载
-	if themeData == nil || len(themeData) == 0 {
-		// 方式3: 如果提供了GitHub仓库信息，尝试从GitHub最新release下载
-		// 这种方式允许用户只需提供owner和repo信息，系统会自动获取最新release的下载链接
+	if themeFile == "" {
 		if req.GitOwner != "" && req.GitRepo != "" {
-			// 从GitHub API获取下载链接
-			// 相当于: DOWNLOAD_URL=$(curl -s https://api.github.com/repos/owner/repo/releases/latest | jq -r ".assets[0].browser_download_url")
 			gitHubURL, err := getGitHubReleaseDownloadURL(req.GitOwner, req.GitRepo)
 			if err != nil {
 				api.RespondError(c, http.StatusBadRequest, "从GitHub获取下载链接失败: "+err.Error())
 				return
 			}
-
-			// 使用获取到的链接下载主题
-			themeData, err = downloadThemeFromURL(gitHubURL)
+			path, err := downloadThemeArchive(gitHubURL)
 			if err != nil {
 				api.RespondError(c, http.StatusBadRequest, "从GitHub下载主题失败: "+err.Error())
 				return
 			}
-			// 保存下载链接，稍后更新到主题配置中
-			// downloadURL = gitHubURL
+			themeFile = path
 		} else if req.URL != "" {
-			// 方式2: 如果提供了新URL，尝试从新URL下载
-			// 检查新URL是否是GitHub仓库地址
 			isGitHub, owner, repo := isGitHubRepoURL(req.URL)
 			if isGitHub {
-				// 如果新URL是GitHub仓库地址，获取最新release
-				// 这里也应用了自动检测GitHub仓库并下载最新release的功能
 				gitHubURL, err := getGitHubReleaseDownloadURL(owner, repo)
 				if err != nil {
 					api.RespondError(c, http.StatusBadRequest, "从GitHub获取下载链接失败: "+err.Error())
 					return
 				}
-
-				// 使用获取到的链接下载主题
-				themeData, err = downloadThemeFromURL(gitHubURL)
+				path, err := downloadThemeArchive(gitHubURL)
 				if err != nil {
 					api.RespondError(c, http.StatusBadRequest, "从GitHub下载主题失败: "+err.Error())
 					return
 				}
-				// 保存GitHub仓库URL，而不是release下载链接，以便将来可以获取最新版本
-				// 这是一个重要的设计决策：我们保存的是GitHub仓库URL，而不是具体的release下载链接
-				// 这样在下次更新时，系统会再次检测到这是GitHub仓库，并自动获取最新的release
-				// downloadURL = req.URL
+				themeFile = path
 			} else {
-				// 新URL不是GitHub仓库地址，直接尝试下载
-				themeData, err = downloadThemeFromURL(req.URL)
+				path, err := downloadThemeArchive(req.URL)
 				if err != nil {
 					api.RespondError(c, http.StatusBadRequest, "从新URL下载主题失败: "+err.Error())
 					return
 				}
-				// downloadURL = req.URL
+				themeFile = path
 			}
 		}
 	}
 
-	// 如果没有成功下载主题数据
-	if themeData == nil || len(themeData) == 0 {
+	if themeFile == "" {
 		api.RespondError(c, http.StatusBadRequest, "无法下载主题，请提供有效的URL或GitHub仓库信息")
 		return
 	}
 
-	// 到这里，我们已经成功获取了主题数据，可能是通过以下四种方式之一：
-	// 1. 原始URL直接下载
-	// 2. 原始URL是GitHub仓库，自动获取最新release下载
-	// 3. 用户提供的新URL下载
-	// 4. 用户提供的GitHub仓库信息，获取最新release下载
-
-	// 临时文件名
-	tempFile := filepath.Join(os.TempDir(), "downloaded_theme.zip")
-	if err := os.WriteFile(tempFile, themeData, 0644); err != nil {
-		api.RespondError(c, http.StatusInternalServerError, "保存文件失败: "+err.Error())
+	downloadedTheme, err := peekThemeFromZip(themeFile)
+	if err != nil {
+		api.RespondError(c, http.StatusBadRequest, err.Error())
 		return
 	}
-	defer os.Remove(tempFile)
-
-	// 解压ZIP文件并验证
-	updatedThemeInfo, err := extractAndValidateTheme(tempFile)
+	if downloadedTheme.Short != req.Short {
+		api.RespondError(c, http.StatusBadRequest, "更新包主题标识与当前主题不一致")
+		return
+	}
+	updatedThemeInfo, err := extractAndValidateTheme(themeFile)
 	if err != nil {
 		api.RespondError(c, http.StatusBadRequest, err.Error())
 		return
 	}
 
-	// 如果下载URL与原始URL不同，更新主题配置中的URL
-	// if downloadURL != themeInfo.URL {
-	// 	updatedThemeInfo.URL = downloadURL
-
-	// 	// 更新主题配置文件
-	// 	updatedConfigPath := filepath.Join("./data/theme", updatedThemeInfo.Short, "komari-theme.json")
-	// 	updatedConfigData, err := json.MarshalIndent(updatedThemeInfo, "", "  ")
-	// 	if err != nil {
-	// 		api.RespondError(c, http.StatusInternalServerError, "生成主题配置失败: "+err.Error())
-	// 		return
-	// 	}
-
-	// 	if err := os.WriteFile(updatedConfigPath, updatedConfigData, 0644); err != nil {
-	// 		api.RespondError(c, http.StatusInternalServerError, "更新主题配置文件失败: "+err.Error())
-	// 		return
-	// 	}
-	// }
-
-	auditlog.Log(
-		c.ClientIP(),
-		c.GetString("uuid"),
-		fmt.Sprintf("Update theme: short=%s, version=%s", updatedThemeInfo.Short, updatedThemeInfo.Version),
-		"info",
-	)
 	api.RespondSuccessMessage(c, "主题更新成功", updatedThemeInfo)
 }
 
-// peekThemeFromZip 仅从ZIP文件中读取komari-theme.json并解析主题信息
+// peekThemeFromZip 仅从ZIP文件中读取主题清单并解析主题信息
 // 不执行解压安装，用于preview模式
 func peekThemeFromZip(zipPath string) (models.Theme, error) {
 	var themeInfo models.Theme
@@ -621,16 +743,9 @@ func peekThemeFromZip(zipPath string) (models.Theme, error) {
 		return themeInfo, err
 	}
 
-	var themeConfigFile *zip.File
-	for _, f := range r.File {
-		if f.Name == "komari-theme.json" {
-			themeConfigFile = f
-			break
-		}
-	}
-
+	themeConfigFile := zipThemeManifest(r.File)
 	if themeConfigFile == nil {
-		return themeInfo, fmt.Errorf("主题配置文件 komari-theme.json 不存在，不是合法的主题包")
+		return themeInfo, fmt.Errorf("%s，不是合法的主题包", thememanifest.MissingMessage())
 	}
 
 	rc, err := themeConfigFile.Open()
@@ -651,7 +766,15 @@ func peekThemeFromZip(zipPath string) (models.Theme, error) {
 		return themeInfo, fmt.Errorf("主题配置格式错误: %v", err)
 	}
 
-	if err := validateThemeManifest(themeInfo); err != nil {
+	if !models.IsLocalizedText(themeInfo.Name) || themeInfo.Short == "" {
+		return themeInfo, fmt.Errorf("主题配置缺少必填字段（name、short）")
+	}
+
+	if !isValidThemeShort(themeInfo.Short) {
+		return themeInfo, fmt.Errorf("主题short字段格式无效，只允许字母、数字、下划线和连字符")
+	}
+
+	if err := themeInfo.ValidateConfiguration(); err != nil {
 		return themeInfo, err
 	}
 
@@ -684,17 +807,9 @@ func ImportTheme(c *gin.Context) {
 		downloadURL = gitHubURL
 	}
 
-	// 下载主题ZIP
-	themeData, err := downloadThemeFromURL(downloadURL)
+	tempFile, err := downloadThemeArchive(downloadURL)
 	if err != nil {
 		api.RespondError(c, http.StatusBadRequest, "下载主题失败: "+err.Error())
-		return
-	}
-
-	// 保存到临时文件
-	tempFile := filepath.Join(os.TempDir(), "import_theme.zip")
-	if err := os.WriteFile(tempFile, themeData, 0644); err != nil {
-		api.RespondError(c, http.StatusInternalServerError, "保存文件失败: "+err.Error())
 		return
 	}
 	defer os.Remove(tempFile)
@@ -748,13 +863,6 @@ func ImportTheme(c *gin.Context) {
 		msg = "主题导入成功（已覆盖同名主题）"
 	}
 
-	auditlog.Log(
-		c.ClientIP(),
-		c.GetString("uuid"),
-		fmt.Sprintf("Import theme: short=%s, version=%s, overwritten=%t, url=%s",
-			installedTheme.Short, installedTheme.Version, overwritten, auditlog.RedactURL(req.URL)),
-		"info",
-	)
 	api.RespondSuccessMessage(c, msg, installedTheme)
 }
 
@@ -764,6 +872,7 @@ func UpdateThemeSettings(c *gin.Context) {
 		api.RespondError(c, http.StatusBadRequest, "主题名称不能为空")
 		return
 	}
+
 	var req map[string]any
 
 	err := c.ShouldBindJSON(&req)
@@ -783,11 +892,5 @@ func UpdateThemeSettings(c *gin.Context) {
 	db.Where("short = ?", theme).
 		Assign(models.ThemeConfiguration{Short: theme, Data: string(data)}).
 		FirstOrCreate(&themeCfg)
-	auditlog.Log(
-		c.ClientIP(),
-		c.GetString("uuid"),
-		auditlog.JoinLines("Update theme settings: theme="+theme, auditlog.FormatMap(req)...),
-		"info",
-	)
 	api.RespondSuccess(c, nil)
 }

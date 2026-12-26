@@ -1,6 +1,9 @@
 package metric
 
 import (
+	"bytes"
+	"compress/flate"
+	"io"
 	"math"
 	"math/rand"
 	"sort"
@@ -73,95 +76,6 @@ func TestTDigestMergeMatchesCombined(t *testing.T) {
 	}
 }
 
-func TestTDigestMergeGroupingAccuracy(t *testing.T) {
-	rng := rand.New(rand.NewSource(17))
-	all := make([]float64, 0, 24*2000)
-	fine := make([]*TDigest, 24)
-	for bucket := range fine {
-		fine[bucket] = NewTDigest(100)
-		for i := 0; i < 2000; i++ {
-			value := math.Abs(rng.NormFloat64())*70 + rng.ExpFloat64()*30
-			fine[bucket].Add(value, 1)
-			all = append(all, value)
-		}
-	}
-
-	flat := NewTDigest(100)
-	grouped := NewTDigest(100)
-	for _, digest := range fine {
-		flat.Merge(digest)
-	}
-	for groupStart := 0; groupStart < len(fine); groupStart += 4 {
-		group := NewTDigest(100)
-		for _, digest := range fine[groupStart : groupStart+4] {
-			group.Merge(digest)
-		}
-		grouped.Merge(group)
-	}
-
-	for name, digest := range map[string]*TDigest{"flat": flat, "grouped": grouped} {
-		if digest.Count() != float64(len(all)) || digest.min != exactQuantile(all, 0) || digest.max != exactQuantile(all, 1) {
-			t.Fatalf("%s exact aggregates changed: count=%v min=%v max=%v", name, digest.Count(), digest.min, digest.max)
-		}
-		for _, q := range []float64{0.5, 0.95, 0.99, 0.999} {
-			exact := exactQuantile(all, q)
-			relErr := math.Abs(digest.Quantile(q)-exact) / math.Abs(exact)
-			if relErr > 0.02 {
-				t.Fatalf("%s q=%v relative error %v exceeds 2%%", name, q, relErr)
-			}
-		}
-	}
-}
-
-func TestTDigestMergeDefersProcessingUntilThreshold(t *testing.T) {
-	source := NewTDigest(30)
-	source.Add(42, 1)
-	if source.processed {
-		t.Fatal("source should have buffered centroid before merge")
-	}
-
-	merged := NewTDigest(30)
-	for i := 0; i <= merged.processThreshold(); i++ {
-		merged.Merge(source)
-	}
-	if !merged.processed {
-		t.Fatal("merge did not process after exceeding threshold")
-	}
-	if source.processed {
-		t.Fatal("merge processed the source digest")
-	}
-
-	merged.Merge(source)
-	if merged.processed {
-		t.Fatal("merge below threshold should remain buffered")
-	}
-	if merged.Count() != float64(merged.processThreshold()+2) {
-		t.Fatalf("count = %v", merged.Count())
-	}
-	if merged.processed {
-		t.Fatal("Count processed buffered centroids")
-	}
-	if value := merged.Quantile(0.5); value != 42 || !merged.processed {
-		t.Fatalf("Quantile did not finalize digest: value=%v processed=%v", value, merged.processed)
-	}
-
-	merged.Merge(source)
-	if merged.processed {
-		t.Fatal("merge below threshold should remain buffered before Encode")
-	}
-	encoded := merged.Encode()
-	if len(encoded) == 0 || !merged.processed {
-		t.Fatal("Encode did not finalize digest")
-	}
-	decoded, err := DecodeTDigest(encoded)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if decoded.Count() != merged.Count() || decoded.min != merged.min || decoded.max != merged.max {
-		t.Fatalf("round trip changed exact aggregates: %#v vs %#v", decoded, merged)
-	}
-}
-
 // TestTDigestEncodeRoundTrip verifies t-digest serialization.
 //
 // TestTDigestEncodeRoundTrip 验证 t-digest 编码和解码往返。
@@ -189,34 +103,79 @@ func TestTDigestEncodeRoundTrip(t *testing.T) {
 	}
 }
 
-func TestStoredTDigestCompressionRoundTrip(t *testing.T) {
-	td := NewTDigest(30)
-	for i := 0; i < 4000; i++ {
-		td.Add(float64(i%97)+float64(i%11)/10, 1)
+func TestTDigestCompressionIsLosslessAndReadsLegacyFormat(t *testing.T) {
+	td := NewTDigest(100)
+	for i := 0; i < 600; i++ {
+		td.Add(float64(i%20), 1)
 	}
-	legacy := td.Encode()
-	stored := encodeStoredTDigest(td)
-	if len(stored) == 0 || stored[0] != 'T' || (stored[1] != storedDigestTypeZstd && stored[1] != storedDigestTypeRaw) {
-		t.Fatalf("unexpected stored digest envelope: %q", stored[:minInt(len(stored), 3)])
+	legacy := td.encodeRaw()
+	compressed := td.Encode()
+	if len(compressed) >= len(legacy) {
+		t.Fatalf("compressed digest size = %d, want less than legacy %d", len(compressed), len(legacy))
 	}
-	back, err := DecodeTDigest(stored)
-	if err != nil {
-		t.Fatalf("decode stored digest: %v", err)
+	if len(compressed) < 3 || compressed[0] != tdigestMagic0 || compressed[1] != tdigestCompressedMagic1 {
+		t.Fatalf("unexpected compressed digest header: %v", compressed[:min(3, len(compressed))])
 	}
-	for _, q := range []float64{0.05, 0.5, 0.95, 0.99} {
-		if math.Abs(back.Quantile(q)-td.Quantile(q)) > 1e-9 {
-			t.Fatalf("stored q=%v mismatch: %v vs %v", q, back.Quantile(q), td.Quantile(q))
+	for name, blob := range map[string][]byte{"legacy": legacy, "compressed": compressed} {
+		decoded, err := DecodeTDigest(blob)
+		if err != nil {
+			t.Fatalf("decode %s digest: %v", name, err)
+		}
+		if decoded.Count() != td.Count() {
+			t.Fatalf("%s digest count = %v, want %v", name, decoded.Count(), td.Count())
+		}
+		for _, q := range []float64{0.5, 0.7, 0.95, 0.99} {
+			if got, want := decoded.Quantile(q), td.Quantile(q); math.Float64bits(got) != math.Float64bits(want) {
+				t.Fatalf("%s digest q=%v = %v, want bit-identical %v", name, q, got, want)
+			}
 		}
 	}
-	legacyBack, err := DecodeTDigest(legacy)
-	if err != nil || math.Abs(legacyBack.Quantile(0.95)-td.Quantile(0.95)) > 1e-9 {
-		t.Fatalf("legacy digest compatibility failed: %v", err)
+	reader := flate.NewReader(bytes.NewReader(compressed[3:]))
+	decompressed, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatalf("decompress digest payload: %v", err)
+	}
+	_ = reader.Close()
+	if !bytes.Equal(decompressed, legacy) {
+		t.Fatal("compressed digest payload does not reproduce the legacy bytes")
 	}
 }
 
-func minInt(a, b int) int {
-	if a < b {
-		return a
+func TestDecodeUpstream14ZstdAndRawEnvelopes(t *testing.T) {
+	td := NewTDigest(30)
+	for i := 0; i < 400; i++ {
+		td.Add(float64(i%17)+0.25, 1)
 	}
-	return b
+	legacy := td.encodeRaw()
+	stored := encodeStoredTDigest(td)
+	if len(stored) < 3 || stored[0] != storedDigestMagic0 {
+		t.Fatalf("unexpected stored digest header: %v", stored[:min(3, len(stored))])
+	}
+	if stored[1] != storedDigestTypeZstd && stored[1] != storedDigestTypeRaw {
+		t.Fatalf("stored digest type = %q, want Z or U", stored[1])
+	}
+
+	rawEnvelope := make([]byte, storedDigestHeaderSize+len(legacy))
+	rawEnvelope[0] = storedDigestMagic0
+	rawEnvelope[1] = storedDigestTypeRaw
+	rawEnvelope[2] = storedDigestVersion
+	copy(rawEnvelope[storedDigestHeaderSize:], legacy)
+
+	for name, blob := range map[string][]byte{
+		"legacy":       legacy,
+		"lite-flate":   td.Encode(),
+		"upstream-14":  stored,
+		"upstream-raw": rawEnvelope,
+	} {
+		decoded, err := DecodeTDigest(blob)
+		if err != nil {
+			t.Fatalf("decode %s digest: %v", name, err)
+		}
+		if decoded.Count() != td.Count() {
+			t.Fatalf("%s digest count = %v, want %v", name, decoded.Count(), td.Count())
+		}
+		if got, want := decoded.Quantile(0.99), td.Quantile(0.99); math.Float64bits(got) != math.Float64bits(want) {
+			t.Fatalf("%s digest q=0.99 = %v, want bit-identical %v", name, got, want)
+		}
+	}
 }

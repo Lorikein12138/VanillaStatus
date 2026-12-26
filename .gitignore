@@ -10,12 +10,13 @@
 __debug*
 
 # local development data
-komari.db
+lite.db
+*.db-shm
+*.db-wal
 /data
 /utils/geoip/data
 .vscode/
 /backup
-/cache
 
 # Test binary, built with `go test -c`
 *.test
@@ -35,8 +36,15 @@ go.work.sum
 
 # build
 komari
-/vanillastatus
-/dist/
 .codex
-.gocache/
-/web/filemanager/data
+
+# Compiled system UI is produced by CI from Lite-web.
+/web/public/systemUI/dist/
+
+# Cursor editor rules stay on this machine.
+.cursor/
+
+# Instance keys are per-machine runtime secrets, never source.
+lite-instance.key
+**/data/lite-instance.key
+

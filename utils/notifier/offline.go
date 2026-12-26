@@ -1,17 +1,22 @@
 package notifier
 
 import (
-	logger "github.com/komari-monitor/komari/utils/log"
+	"fmt"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/komari-monitor/komari/database/clients"
-	"github.com/komari-monitor/komari/database/dbcore"
-	"github.com/komari-monitor/komari/database/models"
-	messageevent "github.com/komari-monitor/komari/database/models/messageEvent"
-	"github.com/komari-monitor/komari/internal/config"
-	"github.com/komari-monitor/komari/utils/messageSender"
-	"github.com/komari-monitor/komari/utils/renewal"
+	logger "github.com/nuomiiiii/lite/utils/log"
+
+	"github.com/nuomiiiii/lite/database/alertsilence"
+	"github.com/nuomiiiii/lite/database/clients"
+	"github.com/nuomiiiii/lite/database/dbcore"
+	"github.com/nuomiiiii/lite/database/models"
+	messageevent "github.com/nuomiiiii/lite/database/models/messageEvent"
+	"github.com/nuomiiiii/lite/pkg/config"
+	"github.com/nuomiiiii/lite/utils/messageSender"
+	"github.com/nuomiiiii/lite/utils/renewal"
 )
 
 // notificationState 保存单个客户端的通知状态。
@@ -27,6 +32,50 @@ type notificationState struct {
 // clientStates 使用 sync.Map 实现对客户端状态的并发访问。
 // 映射关系：clientID (string) -> *notificationState
 var clientStates sync.Map
+
+var suppressOffline atomic.Bool
+
+// ClientIsLive reports whether the node is currently reachable on any
+// transport. The HTTP/WS layer sets this so a dead WebSocket does not page
+// operators while HTTP reports are still landing, and so panel shutdown does
+// not flush a fleet-wide offline burst.
+var ClientIsLive func(clientID string) bool
+
+// SuppressOfflineNotifications drops disconnect events. Call this before
+// closing agent sockets on panel shutdown; those closes are the panel going
+// away, not the nodes.
+func SuppressOfflineNotifications() {
+	suppressOffline.Store(true)
+}
+
+// ResumeOfflineNotifications re-enables disconnect events when starting or
+// restarting background services in-process.
+func ResumeOfflineNotifications() {
+	suppressOffline.Store(false)
+}
+
+func skipOfflineSend(clientID string) bool {
+	if suppressOffline.Load() {
+		return true
+	}
+	if ClientIsLive != nil && ClientIsLive(clientID) {
+		return true
+	}
+	return false
+}
+
+func ForgetClient(clientID string) {
+	value, exists := clientStates.LoadAndDelete(clientID)
+	if !exists {
+		return
+	}
+	state := value.(*notificationState)
+	state.mu.Lock()
+	state.pendingOfflineSince = time.Time{}
+	state.isConnExist = false
+	state.connectionID++
+	state.mu.Unlock()
+}
 
 // getNotificationConfig 获取指定客户端的通知配置。
 // 返回配置对象和一个布尔值，指示全局和该客户端是否启用通知。
@@ -53,8 +102,69 @@ func getOrInitState(clientID string) *notificationState {
 	return val.(*notificationState)
 }
 
+func beginOfflineGrace(state *notificationState, endedConnectionID int64, now time.Time) bool {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+
+	// 只接受当前连接的首次离线事件。旧连接的延迟事件必须被忽略。
+	if !state.pendingOfflineSince.IsZero() || state.connectionID != endedConnectionID {
+		return false
+	}
+	state.pendingOfflineSince = now
+	return true
+}
+
+func recordOnlineConnection(state *notificationState, connectionID int64) (notifyOnline, duplicate bool) {
+	state.mu.Lock()
+	defer state.mu.Unlock()
+
+	state.connectionID = connectionID
+	if state.isFirstConnection {
+		state.isFirstConnection = false
+		state.pendingOfflineSince = time.Time{}
+		state.isConnExist = true
+		return false, false
+	}
+
+	wasPending := !state.pendingOfflineSince.IsZero()
+	state.pendingOfflineSince = time.Time{}
+	if wasPending {
+		return false, false
+	}
+
+	if state.isConnExist {
+		return false, true
+	}
+	state.isConnExist = true
+	return true, false
+}
+
+// RebindOnlineConnection hands notification ownership to a surviving transport
+// when another session for the same client closes, so a later real disconnect
+// of the surviving session still matches state.connectionID.
+func RebindOnlineConnection(clientID string, endedConnectionID, survivingConnectionID int64) {
+	if clientID == "" {
+		return
+	}
+	val, exists := clientStates.Load(clientID)
+	if !exists {
+		return
+	}
+	state := val.(*notificationState)
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.connectionID == endedConnectionID || !state.isConnExist {
+		state.connectionID = survivingConnectionID
+		state.pendingOfflineSince = time.Time{}
+		state.isConnExist = true
+	}
+}
+
 // OfflineNotification 在启用通知且未在宽限期内发送的情况下，发送客户端离线通知。
 func OfflineNotification(clientID string, endedConnectionID int64) {
+	if skipOfflineSend(clientID) {
+		return
+	}
 	client, err := clients.GetClientByUUID(clientID)
 	if err != nil {
 		return
@@ -72,17 +182,9 @@ func OfflineNotification(clientID string, endedConnectionID int64) {
 
 	now := time.Now().UTC()
 	state := getOrInitState(clientID)
-
-	state.mu.Lock()
-	// 如果已处于待通知状态，则不做处理。
-	// 只有当离线事件来自当前的连接会话时，我们才认为它有效。
-	if !state.pendingOfflineSince.IsZero() || state.connectionID != endedConnectionID {
-		state.mu.Unlock()
+	if !beginOfflineGrace(state, endedConnectionID, now) {
 		return
 	}
-	// 标记该客户端为待离线。
-	state.pendingOfflineSince = now
-	state.mu.Unlock()
 
 	// 新建协程，等待宽限期后判断是否需要发送通知。
 	go func(startTime time.Time, expectedConnectionID int64) {
@@ -98,6 +200,10 @@ func OfflineNotification(clientID string, endedConnectionID int64) {
 			logger.Infof("notifier", "%s is reconnected new connID: %d, old connID: %d", clientID, state.connectionID, expectedConnectionID)
 			return
 		}
+		if skipOfflineSend(clientID) {
+			state.pendingOfflineSince = time.Time{}
+			return
+		}
 
 		// 即将发送通知，重置待通知状态。
 		// 需要多一个boolean 是因为pendingOfflineSince在offline睡眠后才修改，可能导致online判断不对
@@ -105,16 +211,22 @@ func OfflineNotification(clientID string, endedConnectionID int64) {
 		state.isConnExist = false
 
 		// Send notification
-		go func() {
-			if err := messageSender.SendNotification(models.EventMessage{
+		message := fmt.Sprintf("🔴%s is offline", client.Name)
+		go func(msg string) {
+			if alertsilence.IsSilencedWithDB(dbcore.GetDBInstance(), alertsilence.KindOffline, clientID, time.Now().UTC()) {
+				return
+			}
+			if err := messageSender.SendEvent(models.EventMessage{
+				Kind:    messageSender.KindOffline,
 				Event:   messageevent.Offline,
 				Clients: []models.Client{client},
 				Time:    time.Now().UTC(),
-				Emoji:   "🔴",
+				//Message: msg,
+				Emoji: "🔴",
 			}); err != nil {
 				logger.ErrorArgs("notifier", "Failed to send offline notification:", err)
 			}
-		}()
+		}(message)
 
 		// 更新数据库中的最后通知时间
 		db := dbcore.GetDBInstance()
@@ -124,68 +236,102 @@ func OfflineNotification(clientID string, endedConnectionID int64) {
 	}(now, endedConnectionID)
 }
 
-// updateOnlineState records a connection before notification configuration is checked.
-// It reports whether this connection should produce an online notification.
-func updateOnlineState(clientID string, connectionID int64) bool {
+// NotifyOnlineAsync synchronously records the online connection ID in memory
+// (preventing instant-disconnect races where Offline runs before Online) and
+// runs DB renewal/notification checks asynchronously.
+func NotifyOnlineAsync(clientID string, connectionID int64) {
+	if clientID == "" {
+		return
+	}
 	state := getOrInitState(clientID)
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	state.connectionID = connectionID
-
-	// 规则1：首次连接不通知。
-	if state.isFirstConnection {
-		state.isFirstConnection = false
-		// 同时清除任何待离线状态（如服务器重启时客户端本已离线）
-		state.pendingOfflineSince = time.Time{}
-		state.isConnExist = true
-		return false
-	}
-
-	// 检查客户端是否处于待离线状态。
-	wasPending := !state.pendingOfflineSince.IsZero()
-	// 上线时总是清除待离线状态。
-	state.pendingOfflineSince = time.Time{}
-
-	// 规则2：宽限期内重连，不通知。
-	if wasPending {
-		return false
-	}
-
-	// 规则3: 没断开后重连, 不通知
-	// 为了解决OfflineNotify中不是全程加锁
-	if state.isConnExist {
-		logger.Debugf("notifier", "%s has connection exist: %d", clientID, connectionID)
-		return false
-	} else {
-		state.isConnExist = true
-	}
-
-	return true
+	notifyOnline, duplicate := recordOnlineConnection(state, connectionID)
+	go func() {
+		defer func() { _ = recover() }()
+		finishOnlineNotification(clientID, connectionID, notifyOnline, duplicate)
+	}()
 }
 
-// OnlineNotification records the connection state and, when enabled, sends a client online notification.
+// OnlineNotification 在启用通知的情况下，发送客户端上线通知。
 func OnlineNotification(clientID string, connectionID int64) {
+	if clientID == "" {
+		return
+	}
+	state := getOrInitState(clientID)
+	notifyOnline, duplicate := recordOnlineConnection(state, connectionID)
+	finishOnlineNotification(clientID, connectionID, notifyOnline, duplicate)
+}
+
+func finishOnlineNotification(clientID string, connectionID int64, notifyOnline, duplicate bool) {
 	client, err := clients.GetClientByUUID(clientID)
 	if err != nil {
 		return
 	}
 	// 上线时检测续费
 	renewal.CheckAndAutoRenewal(client)
-	shouldNotify := updateOnlineState(clientID, connectionID)
-	_, enabled := getNotificationConfig(clientID)
-	if !enabled || !shouldNotify {
+
+	notiConf, enabled := getNotificationConfig(clientID)
+	if !enabled {
+		return
+	}
+	if duplicate {
+		logger.Infof("notifier", "%s has connection exist: %d", clientID, connectionID)
+		return
+	}
+	if !notifyOnline {
 		return
 	}
 
 	// 规则4：客户端离线足够久已通知（或未待离线），现在重新上线，发送上线通知。
-	go func() {
-		if err := messageSender.SendNotification(models.EventMessage{
+	now := time.Now().UTC()
+	message := onlineRecoveryMessageFrom(notiConf, now)
+	go func(msg string) {
+		if err := messageSender.SendEvent(models.EventMessage{
+			Kind:    messageSender.KindOnline,
 			Event:   messageevent.Online,
 			Clients: []models.Client{client},
-			Time:    time.Now().UTC(),
+			Time:    now,
+			Message: msg,
 			Emoji:   "🟢",
 		}); err != nil {
 			logger.ErrorArgs("notifier", "Failed to send online notification:", err)
 		}
-	}()
+	}(message)
+}
+
+func onlineRecoveryMessageFrom(conf *models.OfflineNotification, now time.Time) string {
+	if conf == nil || conf.LastNotified == nil || conf.LastNotified.IsZero() {
+		return ""
+	}
+	return onlineRecoveryMessage(*conf.LastNotified, now)
+}
+
+func onlineRecoveryMessage(offlineSince, now time.Time) string {
+	if offlineSince.IsZero() || now.Before(offlineSince) {
+		return ""
+	}
+	return "离线时间：" + formatChineseDuration(now.Sub(offlineSince))
+}
+
+func formatChineseDuration(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	total := int64(d.Round(time.Second).Seconds())
+	if total < 0 {
+		total = 0
+	}
+	hours := total / 3600
+	minutes := (total % 3600) / 60
+	seconds := total % 60
+	var b strings.Builder
+	if hours > 0 {
+		fmt.Fprintf(&b, "%d小时", hours)
+	}
+	if minutes > 0 {
+		fmt.Fprintf(&b, "%d分钟", minutes)
+	}
+	if seconds > 0 || b.Len() == 0 {
+		fmt.Fprintf(&b, "%d秒", seconds)
+	}
+	return b.String()
 }

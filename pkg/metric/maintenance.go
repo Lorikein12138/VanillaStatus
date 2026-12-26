@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"strings"
 )
@@ -27,7 +28,20 @@ const (
 const (
 	sqliteCheckpointSQL = "PRAGMA wal_checkpoint(TRUNCATE)"
 	sqliteVacuumSQL     = "VACUUM"
+	sqliteOptimizeSQL   = "PRAGMA optimize"
 )
+
+// SQLiteFileSizes separates retained database pages from WAL/SHM runtime
+// sidecars so callers can present stable data size and transient disk usage.
+type SQLiteFileSizes struct {
+	Database int64
+	WAL      int64
+	SHM      int64
+}
+
+func (sizes SQLiteFileSizes) Total() int64 {
+	return sizes.Database + sizes.WAL + sizes.SHM
+}
 
 // Driver returns the Store's configured database backend.
 //
@@ -46,10 +60,11 @@ func (s *Store) MaintenanceAction() MaintenanceAction {
 
 // StorageSize returns the physical bytes occupied by this Store. SQLite
 // includes the main database, WAL, and shared-memory files. Server backends
-// include only the definition, dictionary, and rollup tables managed by Store.
+// include only the definitions, points, and rollups tables managed by Store.
 //
 // StorageSize 返回当前 Store 占用的物理字节数。SQLite 会统计主数据库、WAL
-// 和共享内存文件；服务端数据库只统计 Store 管理的定义、字典和 rollup 表。
+// 和共享内存文件；服务端数据库只统计 Store 管理的 definitions、points 和
+// rollups 三张表。
 func (s *Store) StorageSize(ctx context.Context) (int64, error) {
 	s.maintenanceMu.RLock()
 	defer s.maintenanceMu.RUnlock()
@@ -61,7 +76,8 @@ func (s *Store) StorageSize(ctx context.Context) (int64, error) {
 	}
 
 	if s.cfg.Driver == DriverSQLite {
-		return s.sqliteStorageSize(ctx)
+		files, err := s.sqliteFileSizes(ctx)
+		return files.Total(), err
 	}
 
 	query, args, err := managedStorageSizeQuery(s.cfg.Driver, s.tables)
@@ -75,11 +91,30 @@ func (s *Store) StorageSize(ctx context.Context) (int64, error) {
 	return size, nil
 }
 
+// SQLiteFiles returns the local SQLite database and sidecar sizes. It is only
+// available for SQLite stores; in-memory databases return zero-valued files.
+func (s *Store) SQLiteFiles(ctx context.Context) (SQLiteFileSizes, error) {
+	s.maintenanceMu.RLock()
+	defer s.maintenanceMu.RUnlock()
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed || s.db == nil {
+		return SQLiteFileSizes{}, ErrClosed
+	}
+	if s.cfg.Driver != DriverSQLite {
+		return SQLiteFileSizes{}, fmt.Errorf("%w: storage files are only available for SQLite", ErrInvalidArgument)
+	}
+	return s.sqliteFileSizes(ctx)
+}
+
 // CheckpointWAL copies committed SQLite WAL pages into the main database and
-// truncates the sidecar. Other backends have no local WAL sidecar.
+// truncates the sidecar without rewriting the database. Other backends have no
+// local WAL sidecar, so this is a no-op for them.
 func (s *Store) CheckpointWAL(ctx context.Context) error {
 	s.maintenanceMu.Lock()
 	defer s.maintenanceMu.Unlock()
+
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.closed || s.db == nil {
@@ -98,10 +133,6 @@ func (s *Store) CheckpointWAL(ctx context.Context) error {
 // ReclaimSpace 执行后端专用的阻塞式空间回收操作。该方法会与其他维护调用
 // 串行执行，并阻止 Close 在操作过程中关闭连接池。
 func (s *Store) ReclaimSpace(ctx context.Context) error {
-	// Space reclamation is an explicit, non-cancellable operation. In
-	// particular VACUUM cannot be resumed safely from a short request deadline;
-	// once admitted, it runs to completion or returns a database error.
-	ctx = context.Background()
 	s.maintenanceMu.Lock()
 	defer s.maintenanceMu.Unlock()
 
@@ -113,23 +144,39 @@ func (s *Store) ReclaimSpace(ctx context.Context) error {
 	if _, err := s.cleanupOrphanedMetricData(ctx); err != nil {
 		return err
 	}
+	if s.sqliteStorageV4 {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("metric: begin SQLite V4 reclaim seal: %w", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		if _, err := s.sealSQLiteV4PointsTx(ctx, tx, "", math.MaxInt64, 0, 0); err != nil {
+			return fmt.Errorf("metric: seal SQLite V4 points before reclaim: %w", err)
+		}
+		if _, err := s.sealAllSQLiteV4RollupsTx(ctx, tx, 0, 0); err != nil {
+			return fmt.Errorf("metric: seal SQLite V4 rollups before reclaim: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("metric: commit SQLite V4 reclaim seal: %w", err)
+		}
+	}
 
 	switch s.cfg.Driver {
 	case DriverSQLite:
-		if err := s.reencodeLegacyDigests(ctx); err != nil {
-			return err
-		}
 		if err := sqliteCheckpoint(ctx, s.db); err != nil {
 			return err
 		}
 		if _, err := s.db.ExecContext(ctx, sqliteVacuumSQL); err != nil {
 			return fmt.Errorf("metric: vacuum sqlite database: %w", err)
 		}
-		if _, err := s.db.ExecContext(ctx, "PRAGMA optimize"); err != nil {
-			return fmt.Errorf("metric: optimize sqlite database: %w", err)
+		// VACUUM and optimize can populate the WAL. Checkpoint around optimize so
+		// the reported physical size reflects the completed reclamation.
+		if err := sqliteCheckpoint(ctx, s.db); err != nil {
+			return err
 		}
-		// VACUUM itself can populate the WAL; truncate it again so the reported
-		// physical size reflects the completed reclamation.
+		if err := optimizeSQLite(ctx, s.db); err != nil {
+			return err
+		}
 		return sqliteCheckpoint(ctx, s.db)
 	case DriverMySQL:
 		query, err := managedReclaimQuery(s.cfg.Driver, s.tables)
@@ -156,40 +203,94 @@ func (s *Store) ReclaimSpace(ctx context.Context) error {
 // the physical rewrite returns the freed pages to the filesystem in the same
 // maintenance window.
 func (s *Store) cleanupOrphanedMetricData(ctx context.Context) (int64, error) {
-	var deleted int64
-	result, err := s.db.ExecContext(ctx, fmt.Sprintf(
-		`DELETE FROM %s WHERE NOT EXISTS (SELECT 1 FROM %s s JOIN %s d ON d.name = s.metric_name WHERE s.id = %s.series_id)`,
-		s.tables.rollups, s.tables.series, s.tables.definitions, s.tables.rollups))
-	if err != nil {
-		return deleted, fmt.Errorf("metric: delete orphaned rows from %s: %w", s.tables.rollups, err)
-	}
-	count, err := result.RowsAffected()
-	if err != nil {
-		return deleted, err
-	}
-	deleted += count
-	for _, statement := range []string{
-		fmt.Sprintf(`DELETE FROM %s WHERE NOT EXISTS (SELECT 1 FROM %s r WHERE r.series_id = %s.id)`, s.tables.series, s.tables.rollups, s.tables.series),
-		fmt.Sprintf(`DELETE FROM %s WHERE NOT EXISTS (SELECT 1 FROM %s r WHERE r.label_id = %s.id)`, s.tables.labels, s.tables.rollups, s.tables.labels),
-		fmt.Sprintf(`DELETE FROM %s WHERE NOT EXISTS (SELECT 1 FROM %s r WHERE r.resolution_id = %s.id)`, s.tables.resolutions, s.tables.rollups, s.tables.resolutions),
-	} {
-		result, err := s.db.ExecContext(ctx, statement)
+	if s.sqliteStorageV4 {
+		tx, err := s.db.BeginTx(ctx, nil)
 		if err != nil {
+			return 0, err
+		}
+		defer func() { _ = tx.Rollback() }()
+		rows, err := tx.QueryContext(ctx, fmt.Sprintf(
+			`SELECT DISTINCT s.metric_name FROM %s s
+			 WHERE NOT EXISTS (SELECT 1 FROM %s d WHERE d.name = s.metric_name)`,
+			s.tables.series, s.tables.definitions,
+		))
+		if err != nil {
+			return 0, err
+		}
+		var orphanMetrics []string
+		for rows.Next() {
+			var metricName string
+			if err := rows.Scan(&metricName); err != nil {
+				_ = rows.Close()
+				return 0, err
+			}
+			orphanMetrics = append(orphanMetrics, metricName)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+		if err := rows.Close(); err != nil {
+			return 0, err
+		}
+		var deleted int64
+		for _, metricName := range orphanMetrics {
+			count, err := s.deleteSQLiteV4PointsTx(ctx, tx, Query{MetricName: metricName}, nil)
+			if err != nil {
+				return deleted, err
+			}
+			deleted += count
+			count, err = s.deleteSQLiteV4RollupsTx(ctx, tx, Query{MetricName: metricName}, nil, nil)
+			if err != nil {
+				return deleted, err
+			}
+			deleted += count
+		}
+		for _, table := range []string{s.tables.watermarks} {
+			where := fmt.Sprintf(`NOT EXISTS (SELECT 1 FROM %s WHERE %s.name = %s.metric_name)`,
+				s.tables.definitions, s.tables.definitions, table)
+			count, err := s.deleteRows(ctx, tx, table, where)
+			if err != nil {
+				return deleted, fmt.Errorf("metric: delete orphaned rows from %s: %w", table, err)
+			}
+			deleted += count
+		}
+		if err := s.pruneUnusedSQLiteSeries(ctx, tx); err != nil {
+			return deleted, fmt.Errorf("metric: delete orphaned SQLite series: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
 			return deleted, err
 		}
-		count, err := result.RowsAffected()
+		return deleted, nil
+	}
+	var deleted int64
+	for _, table := range []string{s.tables.points, s.tables.rollups, s.tables.watermarks} {
+		if table == "" {
+			continue
+		}
+		where := fmt.Sprintf(`NOT EXISTS (SELECT 1 FROM %s WHERE %s.name = %s.metric_name)`,
+			s.tables.definitions, s.tables.definitions, table)
+		count, err := s.deleteRows(ctx, s.db, table, where)
 		if err != nil {
-			return deleted, err
+			return deleted, fmt.Errorf("metric: delete orphaned rows from %s: %w", table, err)
 		}
 		deleted += count
+	}
+	if err := s.pruneUnusedSQLiteSeries(ctx, s.db); err != nil {
+		return deleted, fmt.Errorf("metric: delete orphaned SQLite series: %w", err)
 	}
 	return deleted, nil
 }
 
 func (s *Store) sqliteStorageSize(ctx context.Context) (int64, error) {
+	files, err := s.sqliteFileSizes(ctx)
+	return files.Total(), err
+}
+
+func (s *Store) sqliteFileSizes(ctx context.Context) (SQLiteFileSizes, error) {
 	rows, err := s.db.QueryContext(ctx, "PRAGMA database_list")
 	if err != nil {
-		return 0, fmt.Errorf("metric: list sqlite databases: %w", err)
+		return SQLiteFileSizes{}, fmt.Errorf("metric: list sqlite databases: %w", err)
 	}
 
 	var path string
@@ -198,7 +299,7 @@ func (s *Store) sqliteStorageSize(ctx context.Context) (int64, error) {
 		var name, file string
 		if err := rows.Scan(&sequence, &name, &file); err != nil {
 			_ = rows.Close()
-			return 0, fmt.Errorf("metric: scan sqlite database path: %w", err)
+			return SQLiteFileSizes{}, fmt.Errorf("metric: scan sqlite database path: %w", err)
 		}
 		if name == "main" {
 			path = file
@@ -206,28 +307,36 @@ func (s *Store) sqliteStorageSize(ctx context.Context) (int64, error) {
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
-		return 0, fmt.Errorf("metric: list sqlite databases: %w", err)
+		return SQLiteFileSizes{}, fmt.Errorf("metric: list sqlite databases: %w", err)
 	}
 	if err := rows.Close(); err != nil {
-		return 0, fmt.Errorf("metric: close sqlite database list: %w", err)
+		return SQLiteFileSizes{}, fmt.Errorf("metric: close sqlite database list: %w", err)
 	}
 	if path == "" {
 		// SQLite reports an empty path for in-memory databases.
-		return 0, nil
+		return SQLiteFileSizes{}, nil
 	}
 
-	var size int64
-	for _, name := range []string{path, path + "-wal", path + "-shm"} {
+	var sizes SQLiteFileSizes
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		name := path + suffix
 		info, err := os.Stat(name)
 		switch {
 		case err == nil:
-			size += info.Size()
+			switch suffix {
+			case "":
+				sizes.Database = info.Size()
+			case "-wal":
+				sizes.WAL = info.Size()
+			case "-shm":
+				sizes.SHM = info.Size()
+			}
 		case errors.Is(err, os.ErrNotExist):
 		default:
-			return 0, fmt.Errorf("metric: stat sqlite storage file %q: %w", name, err)
+			return SQLiteFileSizes{}, fmt.Errorf("metric: stat sqlite storage file %q: %w", name, err)
 		}
 	}
-	return size, nil
+	return sizes, nil
 }
 
 func sqliteCheckpoint(ctx context.Context, db *sql.DB) error {
@@ -237,6 +346,13 @@ func sqliteCheckpoint(ctx context.Context, db *sql.DB) error {
 	}
 	if busy != 0 {
 		return fmt.Errorf("metric: checkpoint sqlite WAL: database is busy (%d log frames, %d checkpointed)", logFrames, checkpointedFrames)
+	}
+	return nil
+}
+
+func optimizeSQLite(ctx context.Context, db *sql.DB) error {
+	if _, err := db.ExecContext(ctx, sqliteOptimizeSQL); err != nil {
+		return fmt.Errorf("metric: optimize sqlite query planner: %w", err)
 	}
 	return nil
 }
@@ -345,7 +461,11 @@ func managedReclaimQuery(driver Driver, t tables) (string, error) {
 }
 
 func managedTableNames(t tables) []string {
-	return []string{t.definitions, t.series, t.labels, t.resolutions, t.rollups}
+	names := []string{t.definitions, t.points, t.rollups}
+	if t.watermarks != "" {
+		names = append(names, t.watermarks)
+	}
+	return names
 }
 
 func quoteMaintenanceIdentifier(driver Driver, identifier string) string {

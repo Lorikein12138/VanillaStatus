@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -47,6 +46,13 @@ func TestSQLiteStorageSizeAndReclaimSpace(t *testing.T) {
 	if want := sqliteFileSetSize(t, path); before != want {
 		t.Fatalf("StorageSize() = %d, file sum = %d", before, want)
 	}
+	files, err := store.SQLiteFiles(ctx)
+	if err != nil {
+		t.Fatalf("SQLiteFiles() before reclaim: %v", err)
+	}
+	if files.Database == 0 || files.WAL == 0 || files.Total() != before {
+		t.Fatalf("unexpected SQLite file breakdown: %#v (total %d)", files, before)
+	}
 
 	if err := store.ReclaimSpace(ctx); err != nil {
 		t.Fatalf("reclaim sqlite space: %v", err)
@@ -61,6 +67,13 @@ func TestSQLiteStorageSizeAndReclaimSpace(t *testing.T) {
 	if after >= before {
 		t.Fatalf("reclaim did not reduce physical storage: before=%d after=%d", before, after)
 	}
+	afterFiles, err := store.SQLiteFiles(ctx)
+	if err != nil {
+		t.Fatalf("SQLiteFiles() after reclaim: %v", err)
+	}
+	if afterFiles.WAL != 0 {
+		t.Fatalf("WAL size after reclaim and optimize = %d, want 0", afterFiles.WAL)
+	}
 	if err := store.Ping(ctx); err != nil {
 		t.Fatalf("store unusable after reclaim: %v", err)
 	}
@@ -74,6 +87,51 @@ func TestSQLiteStorageSizeAndReclaimSpace(t *testing.T) {
 	if err := store.ReclaimSpace(ctx); !errors.Is(err, ErrClosed) {
 		t.Fatalf("ReclaimSpace() after Close error = %v, want ErrClosed", err)
 	}
+	if err := store.CheckpointWAL(ctx); !errors.Is(err, ErrClosed) {
+		t.Fatalf("CheckpointWAL() after Close error = %v, want ErrClosed", err)
+	}
+}
+
+func TestSQLiteCheckpointWALTruncatesSidecarWithoutVacuum(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	store, err := Open(ctx, SQLiteInDir(dir, WithSQLiteWALAutoCheckpoint(1_000_000)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if _, err := store.db.ExecContext(ctx, `CREATE TABLE checkpoint_fixture (payload BLOB NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO checkpoint_fixture (payload) VALUES (zeroblob(4194304))`); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "metrics.db")
+	walPath := path + "-wal"
+	before, err := os.Stat(walPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before.Size() < 4*1024*1024 {
+		t.Fatalf("WAL size before checkpoint = %d, want at least 4 MiB", before.Size())
+	}
+	if err := store.CheckpointWAL(ctx); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(walPath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	if err == nil && after.Size() != 0 {
+		t.Fatalf("WAL size after checkpoint = %d, want 0", after.Size())
+	}
+	var payloadBytes int
+	if err := store.db.QueryRowContext(ctx, `SELECT length(payload) FROM checkpoint_fixture`).Scan(&payloadBytes); err != nil {
+		t.Fatal(err)
+	}
+	if payloadBytes != 4194304 {
+		t.Fatalf("checkpoint payload bytes = %d, want 4194304", payloadBytes)
+	}
 }
 
 func TestCleanupOrphanedMetricData(t *testing.T) {
@@ -82,42 +140,34 @@ func TestCleanupOrphanedMetricData(t *testing.T) {
 	if err := store.CreateMetric(ctx, Definition{Name: "known", Type: TypeGauge, RetentionDays: 1}); err != nil {
 		t.Fatalf("create known definition: %v", err)
 	}
-	// Simulate a pre-constraint store containing orphaned rows. New stores
-	// reject this state through their database foreign keys.
-	if _, err := store.db.ExecContext(ctx, "PRAGMA foreign_keys = OFF"); err != nil {
-		t.Fatalf("disable foreign keys for legacy fixture: %v", err)
-	}
-	now := time.Now().UTC().UnixMilli()
-	if _, err := store.db.ExecContext(ctx, fmt.Sprintf(`INSERT INTO %s (metric_name, entity_id, tags_hash, tags) VALUES (?, ?, ?, ?)`, store.tables.series), "orphan", "node-1", "hash", "{}"); err != nil {
-		t.Fatalf("seed orphan series: %v", err)
-	}
-	if _, err := store.db.ExecContext(ctx, fmt.Sprintf(`INSERT INTO %s (labels_hash, labels) VALUES (?, ?)`, store.tables.labels), emptyLabelsHash, "{}"); err != nil {
-		t.Fatalf("seed orphan labels: %v", err)
-	}
-	if _, err := store.db.ExecContext(ctx, fmt.Sprintf(`INSERT INTO %s (resolution_milli) VALUES (?)`, store.tables.resolutions), time.Minute.Milliseconds()); err != nil {
-		t.Fatalf("seed orphan resolution: %v", err)
+	if err := store.writeBatch(ctx, store.db, []Point{{
+		MetricName: "orphan", EntityID: "node-1", Timestamp: time.Now().UTC(), Value: 1,
+	}}); err != nil {
+		t.Fatalf("seed orphan point: %v", err)
 	}
 	if _, err := store.db.ExecContext(ctx, fmt.Sprintf(
-		`INSERT INTO %s (series_id, resolution_id, label_id, bucket_milli, count, sum, sum_sq, min_val, max_val, first_val, first_ts_milli, last_val, last_ts_milli, digest, created_at_milli)
-		 SELECT s.id, r.id, l.id, ?, 1, 1, 1, 1, 1, 1, ?, 1, ?, NULL, ? FROM %s s, %s r, %s l WHERE s.metric_name = ?`,
-		store.tables.rollups, store.tables.series, store.tables.resolutions, store.tables.labels,
-	), now, now, now, now, "orphan"); err != nil {
+		`INSERT INTO %s (metric_name, entity_id, tags_hash, tags, resolution_nano, bucket_nano, count, sum, sum_sq, min_val, max_val, first_val, first_ts, last_val, last_ts, digest, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		store.tables.rollups,
+	), "orphan", "node-1", "", "{}", int64(time.Minute), time.Now().UTC().UnixNano(), 1, 1, 1, 1, 1, 1, time.Now().UTC().UnixNano(), 1, time.Now().UTC().UnixNano(), []byte{}, time.Now().UTC().UnixNano()); err != nil {
 		t.Fatalf("seed orphan rollup: %v", err)
 	}
-	if _, err := store.db.ExecContext(ctx, "PRAGMA foreign_keys = ON"); err != nil {
-		t.Fatalf("restore foreign keys after legacy fixture: %v", err)
+	if _, err := store.db.ExecContext(ctx, fmt.Sprintf(
+		`INSERT INTO %s (metric_name, watermark_nano, updated_at) VALUES (?, ?, ?)`, store.tables.watermarks,
+	), "orphan", time.Now().UTC().UnixNano(), time.Now().UTC().UnixNano()); err != nil {
+		t.Fatalf("seed orphan watermark: %v", err)
 	}
 
 	deleted, err := store.cleanupOrphanedMetricData(ctx)
 	if err != nil {
 		t.Fatalf("clean orphaned metric data: %v", err)
 	}
-	if deleted != 4 {
-		t.Fatalf("deleted rows = %d, want 4", deleted)
+	if deleted != 3 {
+		t.Fatalf("deleted rows = %d, want 3", deleted)
 	}
-	for _, table := range []string{store.tables.series, store.tables.labels, store.tables.resolutions, store.tables.rollups} {
+	for _, table := range []string{store.tables.points, store.tables.rollups, store.tables.watermarks} {
 		var count int
-		if err := store.db.QueryRowContext(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM %s`, table)).Scan(&count); err != nil {
+		if err := store.db.QueryRowContext(ctx, fmt.Sprintf(`SELECT COUNT(*) FROM %s WHERE metric_name = ?`, table), "orphan").Scan(&count); err != nil {
 			t.Fatalf("count orphan rows in %s: %v", table, err)
 		}
 		if count != 0 {
@@ -126,85 +176,12 @@ func TestCleanupOrphanedMetricData(t *testing.T) {
 	}
 }
 
-func TestSQLiteReclaimSpaceReencodesLegacyDigestsOnce(t *testing.T) {
-	ctx := context.Background()
-	store := newMemStore(t)
-	if err := store.CreateMetric(ctx, Definition{Name: "latency", Type: TypeGauge, RetentionDays: 30}); err != nil {
-		t.Fatalf("create metric: %v", err)
-	}
-	base := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
-	digest := NewTDigest(30)
-	for i := 0; i < 1000; i++ {
-		digest.Add(float64(i%73), 1)
-	}
-	rollup := PersistedRollup{
-		MetricName: "latency", EntityID: "node-a", Resolution: time.Minute, Bucket: base,
-		Count: 1000, Sum: 0, SumSq: 0, Min: 0, Max: 72,
-		FirstValue: 0, FirstTime: base, LastValue: 50, LastTime: base.Add(59 * time.Second),
-		Digest: digest.Encode(), CreatedAt: base.Add(time.Minute),
-	}
-	for i := 0; i < 1000; i++ {
-		rollup.Sum += float64(i % 73)
-		rollup.SumSq += float64(i%73) * float64(i%73)
-	}
-	if err := store.ImportRollups(ctx, []PersistedRollup{rollup}); err != nil {
-		t.Fatalf("import rollup: %v", err)
-	}
-	var rowID int64
-	if err := store.db.QueryRowContext(ctx, fmt.Sprintf("SELECT rowid FROM %s", store.tables.rollups)).Scan(&rowID); err != nil {
-		t.Fatalf("find rollup rowid: %v", err)
-	}
-	legacy := digest.Encode()
-	if _, err := store.db.ExecContext(ctx, fmt.Sprintf("UPDATE %s SET digest = ? WHERE rowid = ?", store.tables.rollups), legacy, rowID); err != nil {
-		t.Fatalf("seed legacy digest: %v", err)
-	}
-	canceledCtx, cancel := context.WithCancel(ctx)
-	cancel()
-	if err := store.ReclaimSpace(canceledCtx); err != nil {
-		t.Fatalf("reclaim with canceled context: %v", err)
-	}
-	var converted []byte
-	if err := store.db.QueryRowContext(ctx, fmt.Sprintf("SELECT digest FROM %s WHERE rowid = ?", store.tables.rollups), rowID).Scan(&converted); err != nil {
-		t.Fatalf("read converted digest: %v", err)
-	}
-	if isLegacyRawTDigest(converted) {
-		t.Fatalf("legacy digest was not re-encoded: %q", converted[:2])
-	}
-	convertedDigest, err := DecodeTDigest(converted)
-	if err != nil || math.Abs(convertedDigest.Quantile(0.95)-digest.Quantile(0.95)) > 1e-9 {
-		t.Fatalf("converted digest changed percentile semantics: %v", err)
-	}
-	var phase string
-	if err := store.db.QueryRowContext(ctx, fmt.Sprintf("SELECT phase FROM %s WHERE state_key = ?", store.tables.state), digestReencodeStateKey).Scan(&phase); err != nil {
-		t.Fatalf("read re-encode state: %v", err)
-	}
-	if phase != digestReencodeComplete {
-		t.Fatalf("re-encode state = %q, want %q", phase, digestReencodeComplete)
-	}
-	// Completion makes future reclamations skip the historical scan. This row
-	// can only be produced by a legacy/manual import path in practice.
-	if _, err := store.db.ExecContext(ctx, fmt.Sprintf("UPDATE %s SET digest = ? WHERE rowid = ?", store.tables.rollups), legacy, rowID); err != nil {
-		t.Fatalf("restore test legacy digest: %v", err)
-	}
-	if err := store.ReclaimSpace(ctx); err != nil {
-		t.Fatalf("second reclaim: %v", err)
-	}
-	if err := store.db.QueryRowContext(ctx, fmt.Sprintf("SELECT digest FROM %s WHERE rowid = ?", store.tables.rollups), rowID).Scan(&converted); err != nil {
-		t.Fatalf("read retained legacy digest: %v", err)
-	}
-	if !isLegacyRawTDigest(converted) {
-		t.Fatal("completed migration unexpectedly scanned legacy rows again")
-	}
-}
-
 func TestMaintenanceMappings(t *testing.T) {
 	tables := tables{
 		definitions: "Metric_definitions",
 		points:      "Metric_points",
-		series:      "Metric_series",
-		labels:      "Metric_label_sets",
-		resolutions: "Metric_resolutions",
 		rollups:     "Metric_rollups",
+		watermarks:  "Metric_compaction_watermarks",
 	}
 
 	tests := []struct {
@@ -227,18 +204,18 @@ func TestMaintenanceMappings(t *testing.T) {
 			name:       "mysql",
 			driver:     DriverMySQL,
 			action:     MaintenanceOptimize,
-			reclaim:    "OPTIMIZE TABLE `Metric_definitions`, `Metric_series`, `Metric_label_sets`, `Metric_resolutions`, `Metric_rollups`",
-			sizeParts:  []string{"information_schema.TABLES", "TABLE_SCHEMA = DATABASE()", "TABLE_NAME IN (?, ?, ?, ?, ?)"},
-			sizeArgs:   []any{"Metric_definitions", "Metric_series", "Metric_label_sets", "Metric_resolutions", "Metric_rollups"},
+			reclaim:    "OPTIMIZE TABLE `Metric_definitions`, `Metric_points`, `Metric_rollups`, `Metric_compaction_watermarks`",
+			sizeParts:  []string{"information_schema.TABLES", "TABLE_SCHEMA = DATABASE()", "TABLE_NAME IN (?, ?, ?, ?)"},
+			sizeArgs:   []any{"Metric_definitions", "Metric_points", "Metric_rollups", "Metric_compaction_watermarks"},
 			hasSizeSQL: true,
 		},
 		{
 			name:       "postgresql",
 			driver:     DriverPostgreSQL,
 			action:     MaintenanceVacuumFull,
-			reclaim:    `VACUUM (FULL, ANALYZE) "metric_definitions", "metric_series", "metric_label_sets", "metric_resolutions", "metric_rollups"`,
-			sizeParts:  []string{"pg_total_relation_size(c.oid)", "n.nspname = current_schema()", "c.relname IN ($1, $2, $3, $4, $5)"},
-			sizeArgs:   []any{"metric_definitions", "metric_series", "metric_label_sets", "metric_resolutions", "metric_rollups"},
+			reclaim:    `VACUUM (FULL, ANALYZE) "metric_definitions", "metric_points", "metric_rollups", "metric_compaction_watermarks"`,
+			sizeParts:  []string{"pg_total_relation_size(c.oid)", "n.nspname = current_schema()", "c.relname IN ($1, $2, $3, $4)"},
+			sizeArgs:   []any{"metric_definitions", "metric_points", "metric_rollups", "metric_compaction_watermarks"},
 			hasSizeSQL: true,
 		},
 	}

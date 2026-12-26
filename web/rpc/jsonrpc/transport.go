@@ -1,17 +1,21 @@
 package jsonrpc
 
 import (
-	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/komari-monitor/komari/database/accounts"
-	"github.com/komari-monitor/komari/pkg/rpc"
-	"github.com/komari-monitor/komari/web/api"
+	"github.com/nuomiiiii/lite/database/accounts"
+	"github.com/nuomiiiii/lite/pkg/config"
+	"github.com/nuomiiiii/lite/pkg/rpc"
+	"github.com/nuomiiiii/lite/web/api"
+	"github.com/nuomiiiii/lite/web/connection"
 )
 
 // OnRpcRequest 是 /api/rpc2 的统一入口：GET 升级为 WebSocket，POST 处理单条/批量 JSON-RPC。
@@ -34,27 +38,7 @@ func OnRpcRequest(c *gin.Context) {
 func CallFromGin(c *gin.Context, method string, params any) *rpc.JsonRpcResponse {
 	meta := buildContextMeta(c)
 	req := &rpc.JsonRpcRequest{Version: rpc.RPC_VERSION, Method: method, Params: params}
-	resp, guard := dispatchForPublication(c, meta, req)
-	return checkPublication(c, resp, guard, nil)
-}
-
-func dispatchForPublication(c *gin.Context, meta *rpc.ContextMeta, req *rpc.JsonRpcRequest) (*rpc.JsonRpcResponse, monitoring) {
-	var guard monitoring
-	ctx := context.WithValue(c.Request.Context(), publicationKey{}, &guard)
-	return dispatchWithSensitive(ctx, c, meta, req), guard
-}
-
-func checkPublication(c *gin.Context, resp *rpc.JsonRpcResponse, guard monitoring, current *rpc.ContextMeta) *rpc.JsonRpcResponse {
-	if guard.Version == "" || resp.Error != nil {
-		return resp
-	}
-	if current == nil {
-		current = &rpc.ContextMeta{Principal: api.IdentifyPrincipal(c), TempShareValid: api.HasTempAccess(c)}
-	}
-	if guard.current(rpc.NewContextWithMeta(c.Request.Context(), current)) {
-		return resp
-	}
-	return rpc.ErrorResponse(resp.ID, rpc.Unavailable, "Monitoring visibility changed. Retry the request.", nil)
+	return dispatchWithSensitive(c.Request.Context(), c, meta, req)
 }
 
 // dispatchWithSensitive 在统一分发前对敏感方法补充二次验证，使各调用入口行为一致。
@@ -63,7 +47,7 @@ func checkPublication(c *gin.Context, resp *rpc.JsonRpcResponse, guard monitorin
 //
 // 2FA code 按"每请求"提取:优先取自本条 RPC 请求的 params(2fa_code/two_factor_code/otp),
 // 这对 WebSocket 长连接尤其重要——每条敏感消息携带新鲜的 TOTP 码,避免连接级握手码过期或被复用;
-// 缺失时回退到 X-2FA-Code / X-Two-Factor-Code 请求头与 query(REST/直连场景)。
+// 缺失时回退到 X-2FA-Code / X-Two-Factor-Code 请求头（REST/直连场景）。
 //
 // 若请求已被 RequireSensitive2FA 中间件校验过(sensitive_2fa_verified),则跳过,避免重复校验。
 func dispatchWithSensitive(ctx context.Context, c *gin.Context, meta *rpc.ContextMeta, req *rpc.JsonRpcRequest) *rpc.JsonRpcResponse {
@@ -99,22 +83,19 @@ func headerOrQueryTwoFACode(c *gin.Context) string {
 	if code := c.GetHeader("X-Two-Factor-Code"); code != "" {
 		return code
 	}
-	for _, key := range []string{"2fa_code", "two_factor_code", "otp"} {
-		if code := c.Query(key); code != "" {
-			return code
-		}
-	}
 	return ""
 }
 
 func serveWebSocket(c *gin.Context) {
-	conn, err := api.UpgradeSafeConn(c, api.EnableWebSocketCompression)
+	_conn, err := api.UpgradeWebSocket(c)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"status": "error", "error": "Failed to upgrade to WebSocket." + err.Error()})
 		return
 	}
+	conn := connection.NewSafeConn(_conn)
 	defer conn.Close()
 
+	meta := buildContextMeta(c)
 	for {
 		var req rpc.JsonRpcRequest
 		if err := conn.ReadJSON(&req); err != nil {
@@ -132,12 +113,7 @@ func serveWebSocket(c *gin.Context) {
 			continue
 		}
 		// 同步写：SafeConn 内部有锁，串行写避免响应乱序与并发竞态。
-		meta := buildContextMetaForPrincipal(c, api.IdentifyPrincipal(c))
-		resp, guard := dispatchForPublication(c, meta, &req)
-		resp = checkPublication(c, resp, guard, nil)
-		if err := conn.WriteJSON(resp); err != nil {
-			break
-		}
+		conn.WriteJSON(dispatchWithSensitive(context.Background(), c, meta, &req))
 	}
 }
 
@@ -154,21 +130,13 @@ func servePost(c *gin.Context) {
 	}
 	meta := buildContextMeta(c)
 
-	responses := make([]*rpc.JsonRpcResponse, len(requests))
-	guards := make([]monitoring, len(requests))
-	needsCheck := false
-	for i, rreq := range requests {
-		responses[i], guards[i] = dispatchForPublication(c, meta, rreq)
-		needsCheck = needsCheck || guards[i].Version != ""
-	}
-	if needsCheck {
-		current := &rpc.ContextMeta{Principal: api.IdentifyPrincipal(c), TempShareValid: api.HasTempAccess(c)}
-		for i, resp := range responses {
-			responses[i] = checkPublication(c, resp, guards[i], current)
-		}
+	responses := make([]*rpc.JsonRpcResponse, 0, len(requests))
+	for _, rreq := range requests {
+		applyTokenResponseHeaders(c, rreq.Method)
+		responses = append(responses, dispatchWithSensitive(c.Request.Context(), c, meta, rreq))
 	}
 	// 单条直接对象，批量数组（符合 JSON-RPC 2.0）。
-	if len(responses) == 1 && !bytes.HasPrefix(bytes.TrimSpace(body), []byte("[")) {
+	if len(responses) == 1 {
 		c.JSON(http.StatusOK, responses[0])
 	} else {
 		c.JSON(http.StatusOK, responses)
@@ -182,12 +150,9 @@ func buildContextMeta(c *gin.Context) *rpc.ContextMeta {
 	// 优先读取中间件已识别的 principal；未识别时兜底自行识别(如 /api/rpc2 请求)。
 	p := api.GetPrincipal(c)
 	if p == nil {
-		p = api.IdentifyPrincipal(c)
+		p = api.ResolvePrincipalAndCacheSession(c)
 	}
-	return buildContextMetaForPrincipal(c, p)
-}
 
-func buildContextMetaForPrincipal(c *gin.Context, p *rpc.Principal) *rpc.ContextMeta {
 	meta := &rpc.ContextMeta{
 		Principal:  p,
 		Permission: p.PrimaryRole(), // 兼容现有 handler 与 Dispatch
@@ -201,22 +166,45 @@ func buildContextMetaForPrincipal(c *gin.Context, p *rpc.Principal) *rpc.Context
 		meta.UserUUID = p.UserUUID
 		if session, err := c.Cookie("session_token"); err == nil && session != "" {
 			meta.SessionToken = session
-			if user, err := accounts.GetUserBySession(session); err == nil {
+			if cached, ok := api.GetCachedSessionAuth(c, session); ok && cached.UserUUID == p.UserUUID {
+				meta.User = cached.User
+			} else if user, err := accounts.GetUserBySession(session); err == nil {
 				meta.User = &user
+				api.SetCachedSessionAuth(c, api.CachedSessionAuth{
+					SessionToken: session,
+					UserUUID:     user.UUID,
+					User:         &user,
+				})
 			}
 		}
 	case rpc.PrincipalAgent:
 		meta.ClientUUID = p.ClientUUID
-		// 尝试提取 client token(用于某些 handler 需要原始 token 的场景)。
-		// 优先查询参数 ?Authorization=<token>，再尝试 Bearer header。
-		if token := c.Query("Authorization"); token != "" {
-			meta.ClientToken = token
-		} else if auth := c.GetHeader("Authorization"); auth != "" && len(auth) > len("Bearer ") {
-			meta.ClientToken = auth[len("Bearer "):]
+		if auth := c.GetHeader("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+			meta.ClientToken = strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
 		}
 	}
 
 	// 临时分享访问许可。
-	meta.TempShareValid = api.HasTempAccess(c)
+	meta.TempShareValid = hasTempShareAccess(c)
 	return meta
+}
+
+// hasTempShareAccess 校验 temp_key cookie 是否为有效的临时分享访问许可。
+func hasTempShareAccess(c *gin.Context) bool {
+	tempKey, err := c.Cookie("temp_key")
+	if err != nil || tempKey == "" {
+		return false
+	}
+	expireAt, err := config.GetAs[int64]("tempory_share_token_expire_at", 0)
+	if err != nil {
+		return false
+	}
+	allowKey, err := config.GetAs[string]("tempory_share_token", "")
+	if err != nil || allowKey == "" {
+		return false
+	}
+	if subtle.ConstantTimeCompare([]byte(tempKey), []byte(allowKey)) != 1 {
+		return false
+	}
+	return expireAt >= time.Now().Unix()
 }

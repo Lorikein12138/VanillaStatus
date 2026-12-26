@@ -66,7 +66,7 @@ func AggregatePoints(points []Point, query AggregateQuery) ([]AggregatePoint, er
 	out := make([]AggregatePoint, 0, len(keys))
 	for _, key := range keys {
 		group := groups[key]
-		value, err := aggregateValue(group, query.Aggregation)
+		value, err := aggregateMetricValue(group, query.Aggregation)
 		if err != nil {
 			return nil, err
 		}
@@ -80,6 +80,52 @@ func AggregatePoints(points []Point, query AggregateQuery) ([]AggregatePoint, er
 		})
 	}
 	return out, nil
+}
+
+func aggregateMetricValue(points []Point, aggregation Aggregation) (float64, error) {
+	if len(points) == 0 {
+		return 0, nil
+	}
+	if isInternalPingLossAggregation(aggregation) {
+		lossPoints := make([]Point, len(points))
+		for index, point := range points {
+			lossPoints[index] = virtualPingLossPoint(point)
+		}
+		switch aggregation {
+		case aggPingLossAvg:
+			return aggregateValue(lossPoints, AggAvg)
+		case aggPingLossSum:
+			return aggregateValue(lossPoints, AggSum)
+		case aggPingLossMin:
+			return aggregateValue(lossPoints, AggMin)
+		case aggPingLossMax:
+			return aggregateValue(lossPoints, AggMax)
+		case aggPingLossFirst:
+			return aggregateValue(lossPoints, AggFirst)
+		case aggPingLossLast:
+			return aggregateValue(lossPoints, AggLast)
+		case aggPingLossStdDev:
+			return aggregateValue(lossPoints, AggStdDev)
+		case aggPingLossRate:
+			return aggregateValue(lossPoints, AggRate)
+		default:
+			if fraction, ok := parsePingLossPercentile(aggregation); ok {
+				return aggregateValue(lossPoints, Aggregation(fmt.Sprintf("p%g", fraction*100)))
+			}
+		}
+	}
+
+	if points[0].MetricName != sqliteMergedPingLatencyMetric || aggregation == AggCount ||
+		aggregation == AggFirst || aggregation == AggLast || aggregation == AggRate {
+		return aggregateValue(points, aggregation)
+	}
+	valid := make([]Point, 0, len(points))
+	for _, point := range points {
+		if point.Value >= 0 {
+			valid = append(valid, point)
+		}
+	}
+	return aggregateValue(valid, aggregation)
 }
 
 func sortAggregateGroupKeys(keys []aggregateGroupKey) {
@@ -106,51 +152,6 @@ func cloneStringMap(in map[string]string) map[string]string {
 		out[k] = v
 	}
 	return out
-}
-
-// CalculateStats computes summary statistics for a point series.
-//
-// CalculateStats 基于一组点计算统计摘要，包括均值、百分位、首尾值和标准差。
-func CalculateStats(points []Point) (Stats, error) {
-	if len(points) == 0 {
-		// Distinguish "the metric/range yielded no samples" from "the metric
-		// definition does not exist" (which surfaces as ErrNotFound elsewhere).
-		return Stats{}, ErrNoData
-	}
-	points = sortedPoints(points)
-	avg, _ := aggregateValue(points, AggAvg)
-	min, _ := aggregateValue(points, AggMin)
-	max, _ := aggregateValue(points, AggMax)
-	sum, _ := aggregateValue(points, AggSum)
-	p50, _ := aggregateValue(points, AggP50)
-	p95, _ := aggregateValue(points, AggP95)
-	p99, _ := aggregateValue(points, AggP99)
-	first, _ := aggregateValue(points, AggFirst)
-	last, _ := aggregateValue(points, AggLast)
-	rate, _ := aggregateValue(points, AggRate)
-
-	var variance float64
-	for _, p := range points {
-		diff := p.Value - avg
-		variance += diff * diff
-	}
-
-	return Stats{
-		Count:  len(points),
-		Min:    min,
-		Max:    max,
-		Avg:    avg,
-		Sum:    sum,
-		P50:    p50,
-		P95:    p95,
-		P99:    p99,
-		First:  first,
-		Last:   last,
-		Rate:   rate,
-		Start:  points[0].Timestamp,
-		End:    points[len(points)-1].Timestamp,
-		StdDev: math.Sqrt(variance / float64(len(points))),
-	}, nil
 }
 
 // aggregateValue computes one aggregation over a point group.
