@@ -184,6 +184,18 @@ index cbea468..5b12b35 100644
        <Typography sx={{ fontSize: 12, color: "text.secondary", mb: 1, mt: 0.5 }}>
          {t("settings.site.switch_saves_immediately", "开关修改后立即保存。")}
        </Typography>
+diff --git a/src/utils/dashboard.ts b/src/utils/dashboard.ts
+index 7788da2..ea0672b 100644
+--- a/src/utils/dashboard.ts
++++ b/src/utils/dashboard.ts
+@@ -317,6 +317,7 @@ export function shortDashboardDay(day: string, locale: string): string {
+   const parsed = new Date(`${day}T00:00:00+08:00`);
+   if (Number.isNaN(parsed.getTime())) return day;
+   return new Intl.DateTimeFormat(locale, {
++    timeZone: "Asia/Shanghai",
+     month: "numeric",
+     day: "numeric",
+   }).format(parsed);
 diff --git a/tests/settingsSheets.test.ts b/tests/settingsSheets.test.ts
 index e034ef0..f88a7cd 100644
 --- a/tests/settingsSheets.test.ts
