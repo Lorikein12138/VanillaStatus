@@ -214,3 +214,261 @@ index e034ef0..f88a7cd 100644
  test("settings sheets keep overlay motion and do not lock page scroll", () => {
    assert.match(sheet, /disableScrollLock/);
    assert.match(sheet, /keepMounted/);
+diff --git a/src/components/admin/shell/adminShellModel.ts b/src/components/admin/shell/adminShellModel.ts
+index cfc6f4c..0036458 100644
+--- a/src/components/admin/shell/adminShellModel.ts
++++ b/src/components/admin/shell/adminShellModel.ts
+@@ -33,16 +33,17 @@ export type UpdatePhase = "idle" | "preparing" | "restarting";
+ export function parseSemver(input?: string | null): number[] | null {
+   if (!input) return null;
+   const normalized = String(input).trim().replace(/^v/i, "");
+-  const match = normalized.match(/^(\d+)\.(\d+)\.(\d+)/);
++  const match = normalized.match(/^(\d+)\.(\d+)\.(\d+)(?:-r([1-9]\d*))?$/);
+   if (!match) return null;
+-  return [Number(match[1]), Number(match[2]), Number(match[3])];
++  const parts = [Number(match[1]), Number(match[2]), Number(match[3]), Number(match[4] ?? 0)];
++  return parts.every(Number.isSafeInteger) ? parts : null;
+ }
+
+ export function compareSemver(left?: string | null, right?: string | null) {
+   const a = parseSemver(left);
+   const b = parseSemver(right);
+   if (!a || !b) return null;
+-  for (let i = 0; i < 3; i++) {
++  for (let i = 0; i < a.length; i++) {
+     if (a[i] > b[i]) return 1;
+     if (a[i] < b[i]) return -1;
+   }
+@@ -81,23 +82,9 @@ export function visibleReleaseBody(body?: string | null) {
+ export function isReleaseNewer(
+   release: GithubReleaseInfo,
+   currentVersion?: string | null,
+-  currentHash?: string | null,
+ ) {
+-  const comparison = compareSemver(
+-    release.tag_name || release.name,
+-    currentVersion,
+-  );
+-  if (comparison === null) return false;
+-  if (comparison !== 0) return comparison > 0;
+-
+-  const releaseHash = parseReleaseVersionHash(release.body);
+-  const normalizedCurrentHash = currentHash?.trim().toLowerCase();
+-  return Boolean(
+-    releaseHash &&
+-      normalizedCurrentHash &&
+-      normalizedCurrentHash !== "unknown" &&
+-      releaseHash !== normalizedCurrentHash,
+-  );
++  if (!release.tag_name.includes("-r")) return false;
++  return compareSemver(release.tag_name, currentVersion) === 1;
+ }
+
+ export const DESKTOP_SIDEBAR_WIDTH = 256;
+diff --git a/src/components/admin/shell/useAdminShell.ts b/src/components/admin/shell/useAdminShell.ts
+index b6ced87..0ba7ada 100644
+--- a/src/components/admin/shell/useAdminShell.ts
++++ b/src/components/admin/shell/useAdminShell.ts
+@@ -24,11 +24,13 @@ import {
+ import {
+   browserSessionStorage,
+   fetchGithubReleases,
++  githubReleaseUrl,
+   readGithubReleasesCache,
+   scheduleIdleGithubReleasesLoad,
+   writeGithubReleasesCache,
+ } from "@/utils/githubReleases";
+ import {
++  compareSemver,
+   formatReleaseVersion,
+   isReleaseNewer,
+   parseReleaseVersionHash,
+@@ -82,7 +84,7 @@ export function useAdminShell() {
+     : (publicInfo as { version?: string } | undefined)?.version ||
+       versionInfo?.version;
+   const currentReleaseURL = currentVersion
+-    ? `https://github.com/nuomiiiii/Lite/releases/tag/${encodeURIComponent(currentVersion)}`
++    ? githubReleaseUrl(currentVersion)
+     : undefined;
+
+   useEffect(() => {
+@@ -275,14 +277,14 @@ export function useAdminShell() {
+     let ignore = false;
+     const current = (publicInfo as { version?: string } | undefined)?.version ||
+       versionInfo?.version;
+-    const currentHash = versionInfo?.hash;
+     if (!current) return;
+     const storage = browserSessionStorage();
+
+     const applyReleases = (data: GithubReleaseInfo[]) => {
+       const valid = data
+         .filter((release) => !release.draft && !release.prerelease)
+-        .filter((release) => isReleaseNewer(release, current, currentHash));
++        .filter((release) => isReleaseNewer(release, current))
++        .sort((a, b) => compareSemver(b.tag_name, a.tag_name) ?? 0);
+       setReleasesSince(valid);
+       setLatestRelease(valid.length ? valid[0] : null);
+       setUpdateAvailable(valid.length > 0);
+diff --git a/src/utils/githubReleases.ts b/src/utils/githubReleases.ts
+index 052b063..6df32bc 100644
+--- a/src/utils/githubReleases.ts
++++ b/src/utils/githubReleases.ts
+@@ -1,8 +1,9 @@
+ import type { GithubReleaseInfo } from "@/components/admin/shell/adminShellModel";
+
++const repository = "Lorikein12138/VanillaStatus";
+ export const GITHUB_RELEASES_URL =
+-  "https://api.github.com/repos/nuomiiiii/Lite/releases?per_page=20";
+-export const GITHUB_RELEASES_CACHE_KEY = "lite:admin:github-releases:v1";
++  `https://api.github.com/repos/${repository}/releases?per_page=20`;
++export const GITHUB_RELEASES_CACHE_KEY = "vanillastatus:admin:github-releases:v1";
+ export const GITHUB_RELEASES_CACHE_TTL_MS = 30 * 60 * 1000;
+ export const GITHUB_RELEASES_IDLE_DELAY_MS = 2500;
+ export const GITHUB_RELEASES_IDLE_TIMEOUT_MS = 4000;
+@@ -17,13 +18,8 @@ type StorageLike = {
+   setItem: (key: string, value: string) => void;
+ };
+
+-function isGithubReleaseUrl(value: string) {
+-  try {
+-    const url = new URL(value);
+-    return url.protocol === "https:" && url.hostname === "github.com";
+-  } catch {
+-    return false;
+-  }
++export function githubReleaseUrl(tag: string) {
++  return `https://github.com/${repository}/releases/tag/${encodeURIComponent(tag)}`;
+ }
+
+ export function sanitizeGithubReleases(value: unknown): GithubReleaseInfo[] {
+@@ -32,7 +28,7 @@ export function sanitizeGithubReleases(value: unknown): GithubReleaseInfo[] {
+     if (!item || typeof item !== "object") return [];
+     const row = item as Record<string, unknown>;
+     if (typeof row.tag_name !== "string" || !row.tag_name.trim()) return [];
+-    if (typeof row.html_url !== "string" || !isGithubReleaseUrl(row.html_url)) {
++    if (row.html_url !== githubReleaseUrl(row.tag_name)) {
+       return [];
+     }
+     const release: GithubReleaseInfo = {
+diff --git a/tests/adminShellModel.test.ts b/tests/adminShellModel.test.ts
+index 970a4bc..3559557 100644
+--- a/tests/adminShellModel.test.ts
++++ b/tests/adminShellModel.test.ts
+@@ -31,14 +31,22 @@ test("hides both Lite and Komari version-hash comments from release notes", () =
+   );
+ });
+
+-test("treats same version with a different hash as newer", () => {
++test("only newer VanillaStatus revisions trigger updates", () => {
+   const release: GithubReleaseInfo = {
+-    tag_name: "2.2.4",
+-    html_url: "https://github.com/nuomiiiii/Lite/releases/tag/2.2.4",
+-    body: "<!-- lite-version-hash: newhash -->",
++    tag_name: "2.4.0",
++    html_url: "https://github.com/nuomiiiii/Lite/releases/tag/2.4.0",
++    body: "<!-- lite-version-hash: n7k3w2h -->",
+   };
+-  assert.equal(isReleaseNewer(release, "2.2.4", "oldhash"), true);
+-  assert.equal(isReleaseNewer(release, "2.2.4", "newhash"), false);
+-  assert.equal(isReleaseNewer(release, "2.2.5", "oldhash"), false);
+-  assert.equal(isReleaseNewer(release, "2.2.3", "oldhash"), true);
++  assert.equal(isReleaseNewer(release, "2.4.0-r1"), false);
++  for (const tag_name of ["2.4.0-r1", "2.4.1", "2.5.0-rc1", "2.4.0-r2-beta", "2.3.9-r99"]) {
++    assert.equal(isReleaseNewer({ ...release, tag_name }, "2.4.0-r1"), false, tag_name);
++  }
++  const newer = (tag_name: string, current: string) =>
++    isReleaseNewer({ ...release, tag_name, body: "" }, current);
++  assert.equal(newer("2.4.0-r2", "2.4.0-r1"), true);
++  assert.equal(newer("2.4.0-r10", "2.4.0-r9"), true);
++  assert.equal(newer("2.4.0-r9", "2.4.0-r10"), false);
++  assert.equal(newer("2.4.1-r1", "2.4.0-r10"), true);
++  assert.equal(newer("2.4.0-r1", "2.4.0"), true);
++  assert.equal(newer("2.4.0-r1", "unknown"), false);
+ });
+diff --git a/tests/githubReleases.test.ts b/tests/githubReleases.test.ts
+index 79b3e1b..8012173 100644
+--- a/tests/githubReleases.test.ts
++++ b/tests/githubReleases.test.ts
+@@ -13,16 +13,21 @@ import {
+   writeGithubReleasesCache,
+ } from "../src/utils/githubReleases.ts";
+
+-test("github release checks stay on the public Lite repo and skip private fields", () => {
++test("github release checks stay on the VanillaStatus repo and skip private fields", () => {
+   assert.equal(
+     GITHUB_RELEASES_URL,
+-    "https://api.github.com/repos/nuomiiiii/Lite/releases?per_page=20",
++    "https://api.github.com/repos/Lorikein12138/VanillaStatus/releases?per_page=20",
+   );
+   assert.doesNotMatch(GITHUB_RELEASES_URL, /per_page=100/);
++  assert.notEqual(GITHUB_RELEASES_CACHE_KEY, "lite:admin:github-releases:v1");
+   const releases = sanitizeGithubReleases([
+     {
+-      tag_name: "2.3.0",
+-      html_url: "https://github.com/nuomiiiii/Lite/releases/tag/2.3.0",
++      tag_name: "2.4.0",
++      html_url: "https://github.com/nuomiiiii/Lite/releases/tag/2.4.0",
++    },
++    {
++      tag_name: "2.4.0-r1",
++      html_url: "https://github.com/Lorikein12138/VanillaStatus/releases/tag/2.4.0-r1",
+       body: "ok",
+       token: "secret",
+     },
+@@ -33,8 +38,8 @@ test("github release checks stay on the public Lite repo and skip private fields
+   ]);
+   assert.deepEqual(releases, [
+     {
+-      tag_name: "2.3.0",
+-      html_url: "https://github.com/nuomiiiii/Lite/releases/tag/2.3.0",
++      tag_name: "2.4.0-r1",
++      html_url: "https://github.com/Lorikein12138/VanillaStatus/releases/tag/2.4.0-r1",
+       body: "ok",
+     },
+   ]);
+@@ -52,8 +57,8 @@ test("cached github releases expire and ignore malformed payloads", () => {
+     storage,
+     [
+       {
+-        tag_name: "2.3.0",
+-        html_url: "https://github.com/nuomiiiii/Lite/releases/tag/2.3.0",
++        tag_name: "2.4.0-r1",
++        html_url: "https://github.com/Lorikein12138/VanillaStatus/releases/tag/2.4.0-r1",
+       },
+     ],
+     1_000,
+@@ -65,7 +70,7 @@ test("cached github releases expire and ignore malformed payloads", () => {
+   );
+   assert.equal(
+     readGithubReleasesCache(storage, 1_000 + 60_000)?.[0]?.tag_name,
+-    "2.3.0",
++    "2.4.0-r1",
+   );
+   memory.set(GITHUB_RELEASES_CACHE_KEY, "{not-json");
+   assert.equal(readGithubReleasesCache(storage, 1_000), null);
+diff --git a/tests/updateDialog.test.ts b/tests/updateDialog.test.ts
+index a24fbe4..38e9269 100644
+--- a/tests/updateDialog.test.ts
++++ b/tests/updateDialog.test.ts
+@@ -1,6 +1,7 @@
+ import assert from "node:assert/strict";
+ import { readFileSync } from "node:fs";
+ import test from "node:test";
++import { githubReleaseUrl } from "../src/utils/githubReleases.ts";
+
+ import {
+   GITHUB_ALERT_LABELS,
+@@ -69,9 +70,10 @@ test("the version link is shared by the desktop and mobile sidebar", () => {
+   assert.match(source, /data-testid="sidebar-version"/);
+   assert.match(source, /<Github/);
+   assert.match(source, /strokeWidth=\{1\.5\}/);
+-  assert.match(
+-    source,
+-    /github\.com\/nuomiiiii\/Lite\/releases\/tag\/\$\{encodeURIComponent\(currentVersion\)\}/,
++  assert.match(source, /githubReleaseUrl\(currentVersion\)/);
++  assert.equal(
++    githubReleaseUrl("2.4.0-r1"),
++    "https://github.com/Lorikein12138/VanillaStatus/releases/tag/2.4.0-r1",
+   );
+   assert.match(source, /target="_blank"/);
+   assert.match(source, /rel="noopener noreferrer"/);
