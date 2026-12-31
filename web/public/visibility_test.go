@@ -69,3 +69,26 @@ func TestVisibilityPreservesSameVersionCustomTheme(t *testing.T) {
 		t.Fatalf("custom index source %q", key)
 	}
 }
+
+func TestVisibilityAdaptedThemeRequiresExactDigest(t *testing.T) {
+	t.Chdir(t.TempDir())
+	index := strings.Repeat("x", 4260)
+	writeInstalledLiteTheme(t, "1.3.1", index)
+	root := filepath.Join(DataDir, ThemesDir, DefaultTheme)
+	const path = "dist/index.html"
+	if useAdaptedTheme(DefaultTheme, path) {
+		t.Fatal("matched a customized index by length alone")
+	}
+	previous := liteThemeDigests
+	t.Cleanup(func() { liteThemeDigests = previous })
+	liteThemeDigests = map[int64][]string{int64(len(index)): {"another release", themeDigest(root)}}
+	if !useAdaptedTheme(DefaultTheme, path) || useAdaptedTheme(DefaultTheme, "dist/manifest.json") {
+		t.Fatal("expected only the matching distribution to be served from the bundle")
+	}
+	if err := os.WriteFile(filepath.Join(root, DistDir, "custom.js"), []byte("custom"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if useAdaptedTheme(DefaultTheme, path) {
+		t.Fatal("ignored a modified asset")
+	}
+}

@@ -88,8 +88,9 @@ func publicGetPublicSettings(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *
 	if meta := rpc.MetaFromContext(ctx); meta != nil && meta.TempShareValid {
 		p["private_site"] = false
 	}
-	p["is_admin"] = isLoginFromCtx(ctx)
-	p["visibility"] = config.EffectiveVisibility(isLoginFromCtx(ctx))
+	admin := isLoginFromCtx(ctx)
+	p["is_admin"] = admin
+	p["visibility"] = config.EffectiveVisibility(admin)
 	return p, nil
 }
 
@@ -246,7 +247,7 @@ func publicGetRecordsByUUID(ctx context.Context, req *rpc.JsonRpcRequest) (any, 
 			response["has_gpu_data"] = false
 		}
 	}
-	return visibility.Records(v, response)
+	return visibility.History(v, response)
 }
 
 func publicGetPublicPingTasks(_ context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {

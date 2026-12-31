@@ -17,6 +17,7 @@ import (
 	"github.com/nuomiiiii/lite/pkg/config"
 	"github.com/nuomiiiii/lite/pkg/metric"
 	"github.com/nuomiiiii/lite/pkg/rpc"
+	"github.com/nuomiiiii/lite/web/visibility"
 )
 
 const defaultMetricQueryPoints = 500
@@ -133,25 +134,6 @@ type publicPingMetricStatsResponse struct {
 	Count           int                         `json:"count"`
 }
 
-func visibleMetric(v config.Visibility, key string) bool {
-	switch key {
-	case "memory.total", "swap.total", "disk.total":
-		// Legacy capacity metrics survive a storage upgrade.
-		return v.Hardware
-	case "temperature":
-		return v.Load
-	case metricstore.MetricPingLatency, metricstore.MetricPingLoss:
-		return true
-	case metricstore.MetricNetTotalUp, metricstore.MetricNetTotalDown, metricstore.MetricTrafficUp, metricstore.MetricTrafficDown:
-		return v.Traffic
-	case metricstore.MetricGPUMemTotal, metricstore.MetricGPUMem, metricstore.MetricGPUDeviceUsage, metricstore.MetricGPUTemp:
-		// Per-device series carry hardware identifiers in both tags and labels.
-		return v.Hardware && v.Load
-	default:
-		return v.Load
-	}
-}
-
 func publicListMetricDefinitions(ctx context.Context, _ *rpc.JsonRpcRequest) (any, *rpc.JsonRpcError) {
 	store := metricstore.GetStore()
 	if store == nil {
@@ -164,7 +146,7 @@ func publicListMetricDefinitions(ctx context.Context, _ *rpc.JsonRpcRequest) (an
 	out := make([]metricDefinitionResponse, 0, len(defs))
 	v := config.EffectiveVisibility(isLoginFromCtx(ctx))
 	for _, def := range defs {
-		if !visibleMetric(v, def.Name) {
+		if !visibility.Metric(v, def.Name) {
 			continue
 		}
 		out = append(out, metricDefinitionResponse{
@@ -193,7 +175,7 @@ func publicQueryMetrics(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc
 	}
 
 	v := config.EffectiveVisibility(isLoginFromCtx(ctx))
-	metricKeys = slices.DeleteFunc(metricKeys, func(key string) bool { return !visibleMetric(v, key) })
+	metricKeys = slices.DeleteFunc(metricKeys, func(key string) bool { return !visibility.Metric(v, key) })
 	end := metricQueryTimeOrDefault(firstMetricQueryTime(params.End, params.EndTime), time.Now().UTC())
 	startFallback := end.Add(-metricQueryHours(params.Hours))
 	start := metricQueryTimeOrDefault(firstMetricQueryTime(params.Start, params.StartTime), startFallback)

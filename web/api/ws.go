@@ -146,6 +146,14 @@ func buildWSClientsPayload(ctx context.Context, db *gorm.DB, isLogin bool, group
 	return resp
 }
 
+func visibleWSClients(v config.Visibility, payload wsClientsPayload) (any, error) {
+	data, err := visibility.Records(v, payload.Data)
+	if err != nil {
+		return nil, err
+	}
+	return gin.H{"online": payload.Online, "data": data}, nil
+}
+
 func getCachedWSClientsSnapshot(ctx context.Context, db *gorm.DB, isLogin bool, group string) ([]byte, error) {
 	cacheGen := clients.CacheGeneration()
 	key := wsClientsSnapshotKey{
@@ -175,9 +183,9 @@ func getCachedWSClientsSnapshot(ctx context.Context, db *gorm.DB, isLogin bool, 
 		wsSnapshotMu.RUnlock()
 
 		resp := buildWSClientsPayload(ctx, db, isLogin, group, "")
-		filtered, projectionErr := visibility.Records(key.visibility, resp)
+		filtered, projectionErr := visibleWSClients(key.visibility, resp)
 		if projectionErr != nil {
-			return nil, fmt.Errorf("invalid report")
+			return nil, projectionErr
 		}
 		encoded, marshalErr := json.Marshal(gin.H{"status": "success", "data": filtered})
 		if marshalErr != nil {
@@ -250,7 +258,7 @@ func GetClients(c *gin.Context) {
 			return
 		}
 		if initial.Type == rpc.PrincipalAnonymous {
-			if private, err := config.GetAs[bool](config.PrivateSiteKey, false); err != nil || (private && !hasTempAccess(c)) {
+			if private, err := config.GetAs[bool](config.PrivateSiteKey, false); err != nil || (private && !HasTempAccess(c)) {
 				return
 			}
 		}
@@ -278,7 +286,7 @@ func GetClients(c *gin.Context) {
 		}
 		uuID := strings.TrimSpace(strings.TrimPrefix(message, "get "))
 		resp := buildWSClientsPayload(c.Request.Context(), dbcore.GetDBInstance(), isLogin, group, uuID)
-		filtered, projectionErr := visibility.Records(config.EffectiveVisibility(isLogin), resp)
+		filtered, projectionErr := visibleWSClients(config.EffectiveVisibility(isLogin), resp)
 		if projectionErr != nil {
 			return
 		}
