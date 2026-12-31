@@ -36,4 +36,10 @@ func TestMJPEGUsesGuestProjection(t *testing.T) {
 	if len(nodes) != 1 || nodes[0].Name != "visible" || nodes[0].Price != 0 || statuses[id].NetTotalDown != 0 || statuses[id].CPU != 24 {
 		t.Fatalf("unexpected guest data: %+v, %+v", nodes, statuses)
 	}
+	// Both font paths must consume the same anonymous projection.
+	normal := renderStatusTable(context.Background(), "en", nil, false)
+	fallback := renderStatusTable(context.Background(), "en", nil, true)
+	if normal.Bounds().Dx() != imageWidth || fallback.Bounds().Dy() != normal.Bounds().Dy()+30 {
+		t.Fatal("unexpected status table or missing font warning")
+	}
 }

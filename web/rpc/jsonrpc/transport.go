@@ -2,17 +2,14 @@ package jsonrpc
 
 import (
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/nuomiiiii/lite/database/accounts"
-	"github.com/nuomiiiii/lite/pkg/config"
 	"github.com/nuomiiiii/lite/pkg/rpc"
 	"github.com/nuomiiiii/lite/web/api"
 	"github.com/nuomiiiii/lite/web/connection"
@@ -112,12 +109,18 @@ func serveWebSocket(c *gin.Context) {
 			conn.WriteJSON(jerr.ResponseWithID(req.ID))
 			continue
 		}
-		if !api.WebSocketPrincipalValid(c, meta.Principal) {
+		// 普通用户请求由 Dispatch 逐次校验会话。敏感操作须在消耗二次验证码前校验。
+		if meta.Principal.Type == rpc.PrincipalUser && meta.SessionToken == "" {
 			return
+		}
+		if meta.Principal.Type != rpc.PrincipalUser || rpc.IsSensitive(req.Method) {
+			if !api.WebSocketPrincipalValid(c, meta.Principal) {
+				return
+			}
 		}
 		if meta.Principal.Type == rpc.PrincipalAnonymous && meta.TempShareValid {
 			// Dispatch applies the current private-site policy for this method.
-			meta.TempShareValid = hasTempShareAccess(c)
+			meta.TempShareValid = api.HasTempAccess(c)
 		}
 		// 同步写：SafeConn 内部有锁，串行写避免响应乱序与并发竞态。
 		conn.WriteJSON(dispatchWithSensitive(context.Background(), c, meta, &req))
@@ -192,26 +195,6 @@ func buildContextMeta(c *gin.Context) *rpc.ContextMeta {
 	}
 
 	// 临时分享访问许可。
-	meta.TempShareValid = hasTempShareAccess(c)
+	meta.TempShareValid = api.HasTempAccess(c)
 	return meta
-}
-
-// hasTempShareAccess 校验 temp_key cookie 是否为有效的临时分享访问许可。
-func hasTempShareAccess(c *gin.Context) bool {
-	tempKey, err := c.Cookie("temp_key")
-	if err != nil || tempKey == "" {
-		return false
-	}
-	expireAt, err := config.GetAs[int64]("tempory_share_token_expire_at", 0)
-	if err != nil {
-		return false
-	}
-	allowKey, err := config.GetAs[string]("tempory_share_token", "")
-	if err != nil || allowKey == "" {
-		return false
-	}
-	if subtle.ConstantTimeCompare([]byte(tempKey), []byte(allowKey)) != 1 {
-		return false
-	}
-	return expireAt >= time.Now().Unix()
 }

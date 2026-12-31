@@ -7,14 +7,17 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 )
 
-// SHA-256 over sorted paths, a NUL and each file's binary SHA-256 for
-// upstream Lite-theme v1.3.1. Preview sidecars and the site-specific PWA
-// manifest are intentionally excluded and continue to be served locally.
-const officialLiteThemeDigest = "1dfa740623a053d2c5142531fb3db7ba272f5a0fcca9ffbc9f12adaecc37024f"
+// Match only known unmodified releases. The index size is a cheap prefilter.
+// The digest covers sorted paths, a NUL and each file's SHA-256.
+var liteThemeDigests = map[int64][]string{
+	4203: {"1dfa740623a053d2c5142531fb3db7ba272f5a0fcca9ffbc9f12adaecc37024f"}, // Lite-theme v1.3.1
+	4260: {"4b04ebc6fa2548d9819c2a2a021d0916ef304293ccfa4fa4c0146b623645816e"}, // VanillaStatus 2.4.0-r1/r2
+}
 
 var adaptedTheme = sync.OnceValue(func() bool {
 	index, _, ok := embeddedFileContent("bundledThemes/Lite-theme", "dist/index.html")
@@ -94,10 +97,10 @@ func useAdaptedTheme(themeID, relative string) bool {
 		return false
 	}
 	root := filepath.Join(DataDir, ThemesDir, themeID)
-	// The unmodified release index is 4203 bytes. Skip the tree walk for
-	// the bundled application itself and other non-matching installations.
-	if info, err := os.Stat(filepath.Join(root, DistDir, IndexFile)); err != nil || info.Size() != 4203 {
+	info, err := os.Stat(filepath.Join(root, DistDir, IndexFile))
+	if err != nil {
 		return false
 	}
-	return themeDigest(root) == officialLiteThemeDigest
+	digests := liteThemeDigests[info.Size()]
+	return len(digests) > 0 && slices.Contains(digests, themeDigest(root))
 }

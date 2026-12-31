@@ -138,7 +138,7 @@ func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 					total += len(grouped[name])
 				}
 			}
-			return visibility.Records(config.EffectiveVisibility(isLoginFromCtx(ctx)), struct {
+			return visibility.History(config.EffectiveVisibility(isAdmin), struct {
 				Count    int                     `json:"count"`
 				Records  map[string][]flatRecord `json:"records"`
 				LoadType string                  `json:"load_type"`
@@ -169,7 +169,7 @@ func getRecords(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpc
 				total += len(grouped[name])
 			}
 		}
-		return visibility.Records(config.EffectiveVisibility(isLoginFromCtx(ctx)), struct {
+		return visibility.History(config.EffectiveVisibility(isAdmin), struct {
 			Count   int                        `json:"count"`
 			Records map[string][]models.Record `json:"records"`
 			From    time.Time                  `json:"from"`

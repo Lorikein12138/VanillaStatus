@@ -23,15 +23,9 @@ runs:
       run: |
         set -euo pipefail
         bash scripts/build-frontend.sh
-        grep -F '/system-assets/' web/public/systemUI/dist/index.html
-        test -f web/public/bundledThemes/Lite-theme/Lite-theme.json
-        test -f web/public/bundledThemes/Lite-theme/preview.png
-        test -f web/public/bundledThemes/Lite-theme/dist/index.html
         test ! -e web/public/rescueTheme
         test ! -e web/public/bundledThemes/Lite-theme/komari-theme.json
         test ! -e web/public/bundledThemes/nezha
-        grep -F '/favicon.png' web/public/bundledThemes/Lite-theme/dist/index.html
-        grep -F '/assets/index.' web/public/bundledThemes/Lite-theme/dist/index.html
 
     - name: Pack frontend artifact
       if: ${{ inputs.artifact-name != '' }}

@@ -103,80 +103,86 @@ index 8eaaabe..cb86951 100644
        "heading_description": "管理網站資訊、存取方式、嵌入自訂程式碼與資料備份。",
        "load_error": "暫時無法載入網站設定。",
 diff --git a/src/pages/admin/auditLogMessage.ts b/src/pages/admin/auditLogMessage.ts
-index af21f22..21b7842 100644
+index af21f22..d7ec4a4 100644
 --- a/src/pages/admin/auditLogMessage.ts
 +++ b/src/pages/admin/auditLogMessage.ts
-@@ -39,6 +39,13 @@ const SETTING_LABEL: Record<string, string> = {
+@@ -1,3 +1,5 @@
++import { guestFields } from "./settings/guestVisibility.ts";
++
+ const SETTING_LABEL: Record<string, string> = {
+   admin_default_page_size: "settings.general.admin_default_page_size",
+   allow_mcp: "settings.general.allow_mcp",
+@@ -39,7 +41,7 @@ const SETTING_LABEL: Record<string, string> = {
    o_auth_provider: "settings.sso.provider",
    private_site: "settings.site.private_site",
    script_domain: "settings.site.script_domain_label",
-+  guest_show_hardware: "settings.site.guest_show_hardware",
-+  guest_show_load: "settings.site.guest_show_load",
-+  guest_show_return_route: "settings.site.guest_show_return_route",
-+  guest_show_bandwidth: "settings.site.guest_show_bandwidth",
-+  guest_show_traffic: "settings.site.guest_show_traffic",
-+  guest_show_price: "settings.site.guest_show_price",
-+  guest_show_expiry: "settings.site.guest_show_expiry",
-   send_ip_addr_to_guest: "settings.site.send_ip_addr_to_guest",
+-  send_ip_addr_to_guest: "settings.site.send_ip_addr_to_guest",
++  ...Object.fromEntries(guestFields.map((key) => [key, `settings.site.${key}`])),
    session_ttl_seconds: "account.auto_logout",
    sitename: "settings.site.name",
+   tempory_share_token: "settings.site.tempory_share",
 diff --git a/src/pages/admin/settings/site.tsx b/src/pages/admin/settings/site.tsx
-index cbea468..5b12b35 100644
+index cbea468..71ceb95 100644
 --- a/src/pages/admin/settings/site.tsx
 +++ b/src/pages/admin/settings/site.tsx
-@@ -486,6 +486,16 @@ function BasicInfoPanel({
-   );
- }
+@@ -51,6 +51,7 @@ import {
+   type UploadProgressState,
+   withUploadProgressCopy,
+ } from "@/utils/uploadProgress";
++import { guestFieldEnabled, guestFields } from "./guestVisibility";
 
-+const guestFields = [
-+  "guest_show_hardware",
-+  "guest_show_load",
-+  "guest_show_return_route",
-+  "guest_show_bandwidth",
-+  "guest_show_traffic",
-+  "guest_show_price",
-+  "guest_show_expiry",
-+] as const;
-+
- function AccessPanel({
-   open,
-   conceal = false,
-@@ -507,7 +517,7 @@ function AccessPanel({
-   const [savingKey, setSavingKey] = useState("");
+ const DEFAULT_SITE_ICON = "/favicon.png?v=lite-icon-0e86dd";
+ const siteIconPreviewSx = {
+@@ -504,18 +505,18 @@ function AccessPanel({
+   setSettings: (value: any) => void;
+ }) {
+   const { t } = useTranslation();
+-  const [savingKey, setSavingKey] = useState("");
++  const [saving, setSaving] = useState(false);
 
    const saveSwitch = async (key: string, value: boolean) => {
 -    const previous = Boolean(settings[key]);
-+    const previous = settings[key] ?? key.startsWith("guest_show_");
-     setSavingKey(key);
+-    setSavingKey(key);
++    const previous = settings[key];
++    setSaving(true);
      setSettings((current: any) => ({ ...current, [key]: value }));
      try {
-@@ -532,18 +542,30 @@ function AccessPanel({
+       await updateSettingsWithToast({ [key]: value }, t);
+     } catch {
+       setSettings((current: any) => ({ ...current, [key]: previous }));
+     } finally {
+-      setSavingKey("");
++      setSaving(false);
+     }
+   };
+
+@@ -532,18 +533,23 @@ function AccessPanel({
          title={t("settings.site.private_site")}
          description={t("settings.site.private_site_help", "开启后，访客需要登录或临时链接访问")}
          checked={Boolean(settings.private_site)}
 -        disabled={savingKey === "private_site"}
-+        disabled={Boolean(savingKey)}
++        disabled={saving}
          onChange={(next) => void saveSwitch("private_site", next)}
        />
+-      <SettingsSwitchRow
+-        icon={<Globe size={21} />}
+-        title={t("settings.site.send_ip_addr_to_guest")}
+-        description={t("settings.site.send_ip_guest_help", "例如 9.*.*.*，实际展示由主题决定")}
+-        checked={Boolean(settings.send_ip_addr_to_guest)}
+-        disabled={savingKey === "send_ip_addr_to_guest"}
+-        onChange={(next) => void saveSwitch("send_ip_addr_to_guest", next)}
+-        border={false}
+-      />
 +      <Typography sx={{ fontSize: 14, fontWeight: 600, mt: 2 }}>{t("settings.site.guest_section")}</Typography>
 +      <Typography sx={{ fontSize: 12, color: "text.secondary" }}>{t("settings.site.guest_help")}</Typography>
-       <SettingsSwitchRow
-         icon={<Globe size={21} />}
-         title={t("settings.site.send_ip_addr_to_guest")}
-         description={t("settings.site.send_ip_guest_help", "例如 9.*.*.*，实际展示由主题决定")}
-         checked={Boolean(settings.send_ip_addr_to_guest)}
--        disabled={savingKey === "send_ip_addr_to_guest"}
-+        disabled={Boolean(savingKey)}
-         onChange={(next) => void saveSwitch("send_ip_addr_to_guest", next)}
--        border={false}
-       />
 +      {guestFields.map((key, index) => (
 +        <SettingsSwitchRow
 +          key={key}
-+          icon={<Devices size={21} />}
++          icon={key === "send_ip_addr_to_guest" ? <Globe size={21} /> : <Devices size={21} />}
 +          title={t(`settings.site.${key}`)}
-+          checked={settings[key] ?? true}
-+          disabled={Boolean(savingKey)}
++          description={key === "send_ip_addr_to_guest" ? t("settings.site.send_ip_guest_help") : undefined}
++          checked={guestFieldEnabled(settings, key)}
++          disabled={saving}
 +          onChange={(next) => void saveSwitch(key, next)}
 +          border={index < guestFields.length - 1}
 +        />
@@ -197,18 +203,34 @@ index 7788da2..ea0672b 100644
      day: "numeric",
    }).format(parsed);
 diff --git a/tests/settingsSheets.test.ts b/tests/settingsSheets.test.ts
-index e034ef0..f88a7cd 100644
+index e034ef0..1b8ebf4 100644
 --- a/tests/settingsSheets.test.ts
 +++ b/tests/settingsSheets.test.ts
-@@ -12,6 +12,13 @@ const api = readFileSync("src/lib/api.ts", "utf8");
+@@ -1,6 +1,7 @@
+ import assert from "node:assert/strict";
+ import { existsSync, readFileSync } from "node:fs";
+ import test from "node:test";
++import { guestFields, guestFieldEnabled } from "../src/pages/admin/settings/guestVisibility.ts";
+
+ const sheet = readFileSync("src/components/admin/SettingsSheetDialog.tsx", "utf8");
+ const chrome = readFileSync("src/components/admin/SettingsChrome.tsx", "utf8");
+@@ -12,6 +13,21 @@ const api = readFileSync("src/lib/api.ts", "utf8");
  const accountContext = readFileSync("src/contexts/AccountContext.tsx", "utf8");
  const signOn = readFileSync("src/pages/admin/settings/sign-on.tsx", "utf8");
 
-+test("access settings offer individual guest permissions", () => {
-+  for (const group of ["hardware", "load", "return_route", "bandwidth", "traffic", "price", "expiry"]) {
-+    assert.ok(site.includes("guest_show_" + group), group);
++test("guest permissions retain legacy defaults and reject invalid values", () => {
++  assert.deepEqual(guestFields, [
++    "send_ip_addr_to_guest", "guest_show_hardware", "guest_show_load",
++    "guest_show_return_route", "guest_show_bandwidth", "guest_show_traffic",
++    "guest_show_price", "guest_show_expiry",
++  ]);
++  for (const key of guestFields) {
++    assert.equal(guestFieldEnabled({}, key), key !== "send_ip_addr_to_guest");
++    assert.equal(guestFieldEnabled({ [key]: true }, key), true);
++    for (const value of [false, null, "true", 1]) {
++      assert.equal(guestFieldEnabled({ [key]: value }, key), false);
++    }
 +  }
-+  assert.match(site, /send_ip_addr_to_guest/);
 +});
 +
  test("settings sheets keep overlay motion and do not lock page scroll", () => {
@@ -472,3 +494,60 @@ index a24fbe4..38e9269 100644
    );
    assert.match(source, /target="_blank"/);
    assert.match(source, /rel="noopener noreferrer"/);
+diff --git a/src/pages/admin/settings/guestVisibility.ts b/src/pages/admin/settings/guestVisibility.ts
+new file mode 100644
+index 0000000..3ba96f8
+--- /dev/null
++++ b/src/pages/admin/settings/guestVisibility.ts
+@@ -0,0 +1,18 @@
++export const guestFields = [
++  "send_ip_addr_to_guest",
++  "guest_show_hardware",
++  "guest_show_load",
++  "guest_show_return_route",
++  "guest_show_bandwidth",
++  "guest_show_traffic",
++  "guest_show_price",
++  "guest_show_expiry",
++] as const;
++
++export function guestFieldEnabled(
++  settings: Record<string, unknown>,
++  key: (typeof guestFields)[number],
++) {
++  const value = settings[key];
++  return value === undefined ? key !== "send_ip_addr_to_guest" : value === true;
++}
+diff --git a/tests/auditLogMessage.test.ts b/tests/auditLogMessage.test.ts
+index 2f23c7b..e6c5a60 100644
+--- a/tests/auditLogMessage.test.ts
++++ b/tests/auditLogMessage.test.ts
+@@ -4,6 +4,7 @@ import path from "node:path";
+ import test from "node:test";
+ import { fileURLToPath } from "node:url";
+ import { formatAuditMessage } from "../src/pages/admin/auditLogMessage.ts";
++import { guestFields } from "../src/pages/admin/settings/guestVisibility.ts";
+
+ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+@@ -34,6 +35,20 @@ function translate(source: Record<string, unknown>) {
+   };
+ }
+
++test("guest visibility switches and audit entries use the same translated labels", () => {
++  for (const filename of ["zh_CN.json", "zh_TW.json", "en.json", "ja_JP.json"]) {
++    const t = translate(locale(filename));
++    for (const setting of guestFields) {
++      const message = JSON.stringify({ k: "audit.bool_on", p: { setting } });
++      assert.equal(
++        formatAuditMessage(message, t),
++        t("audit.bool_on", { setting: t(`settings.site.${setting}`) }),
++        filename + " " + setting,
++      );
++    }
++  }
++});
++
+ test("setting logs use the on-screen name in every language", () => {
+   const message = JSON.stringify({
+     k: "audit.bool_on",

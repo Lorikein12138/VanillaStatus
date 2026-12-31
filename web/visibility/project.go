@@ -105,7 +105,7 @@ func node(v config.Visibility, o map[string]any) {
 
 // Decode only restricted responses. UseNumber preserves exact 64-bit byte
 // counters and lets us distinguish an omitted field from a real zero.
-func project(value any, filter func(map[string]any)) (any, *rpc.JsonRpcError) {
+func project(value any, filter func(any)) (any, *rpc.JsonRpcError) {
 	raw, err := json.Marshal(value)
 	if err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, "Invalid response", nil)
@@ -116,78 +116,125 @@ func project(value any, filter func(map[string]any)) (any, *rpc.JsonRpcError) {
 	if err := decoder.Decode(&result); err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, "Invalid response", nil)
 	}
-	var walk func(any)
-	walk = func(value any) {
-		switch o := value.(type) {
-		case []any:
-			for _, item := range o {
-				walk(item)
+	filter(result)
+	return result, nil
+}
+
+// Project only DTOs at the declared collection boundary. Node IDs and
+// nested Ping task IDs are arbitrary and can coincide with field names.
+func each(value any, filter func(map[string]any)) {
+	switch items := value.(type) {
+	case []any:
+		for _, item := range items {
+			if row, ok := item.(map[string]any); ok {
+				filter(row)
 			}
-		case map[string]any:
-			filter(o)
-			for _, child := range o {
-				walk(child)
+		}
+	case map[string]any:
+		for _, item := range items {
+			if row, ok := item.(map[string]any); ok {
+				filter(row)
 			}
 		}
 	}
-	walk(result)
-	return result, nil
+}
+
+func Node(v config.Visibility, value any) (any, *rpc.JsonRpcError) {
+	if v.Hardware && v.Bandwidth && v.Traffic && v.Price && v.Expiry {
+		return value, nil
+	}
+	return project(value, func(result any) {
+		if obj, ok := result.(map[string]any); ok {
+			node(v, obj)
+		}
+	})
 }
 
 func Nodes(v config.Visibility, value any) (any, *rpc.JsonRpcError) {
 	if v.Hardware && v.Bandwidth && v.Traffic && v.Price && v.Expiry {
 		return value, nil
 	}
-	return project(value, func(o map[string]any) {
-		if _, ok := o["name"].(string); ok {
-			node(v, o)
+	return project(value, func(result any) {
+		each(result, func(o map[string]any) { node(v, o) })
+	})
+}
+
+func record(v config.Visibility, o map[string]any) {
+	if !v.Hardware {
+		remove(o, "mem_total", "ram_total", "swap_total", "disk_total", "ram_percent", "swap_percent", "disk_percent", "gpu_count", "gpu_detailed_info")
+		if cpu, ok := o["cpu"].(map[string]any); ok {
+			remove(cpu, "name", "cores", "arch")
+		}
+		if gpu, ok := o["gpu"].(map[string]any); ok {
+			remove(gpu, "count", "detailed_info")
+		}
+	}
+	if !v.Load {
+		remove(o, "cpu", "gpu", "gpu_average_usage", "gpu_detailed_info", "ram", "swap", "disk", "ram_percent", "swap_percent", "disk_percent", "load", "load5", "load15", "temp", "net_in", "net_out", "process", "connections", "connections_tcp", "connections_udp")
+	}
+	if !v.Traffic {
+		remove(o, "net_total_up", "net_total_down", "traffic_up", "traffic_down")
+	}
+	for _, key := range []string{"cpu", "ram", "swap", "disk", "network"} {
+		if nested, ok := o[key].(map[string]any); ok {
+			if !v.Hardware {
+				delete(nested, "total")
+			}
+			if !v.Load {
+				remove(nested, "up", "down")
+			}
+			if !v.Traffic {
+				remove(nested, "totalUp", "totalDown")
+			}
+			if len(nested) == 0 {
+				delete(o, key)
+			}
+		}
+	}
+}
+
+func Record(v config.Visibility, value any) (any, *rpc.JsonRpcError) {
+	if v.Hardware && v.Load && v.Traffic {
+		return value, nil
+	}
+	return project(value, func(result any) {
+		if row, ok := result.(map[string]any); ok {
+			record(v, row)
 		}
 	})
 }
 
+// Records accepts a list of reports or a map keyed by node ID.
 func Records(v config.Visibility, value any) (any, *rpc.JsonRpcError) {
 	if v.Hardware && v.Load && v.Traffic {
 		return value, nil
 	}
-	return project(value, func(o map[string]any) {
-		// Ignore container maps (including arbitrary node IDs) and Ping stats.
-		if _, ok := o["client"].(string); !ok {
-			if _, ok := o["updated_at"].(string); !ok {
-				if _, ok := o["device_index"].(json.Number); !ok {
-					return
-				}
-			}
+	return project(value, func(result any) {
+		each(result, func(row map[string]any) { record(v, row) })
+	})
+}
+
+// History retains the official response metadata and grouped or flat records.
+// GPU details are queried only when both hardware and load are visible.
+func History(v config.Visibility, value any) (any, *rpc.JsonRpcError) {
+	if v.Hardware && v.Load && v.Traffic {
+		return value, nil
+	}
+	return project(value, func(result any) {
+		envelope, ok := result.(map[string]any)
+		if !ok {
+			return
 		}
-		if !v.Hardware {
-			remove(o, "mem_total", "ram_total", "swap_total", "disk_total", "ram_percent", "swap_percent", "disk_percent", "gpu_count", "gpu_detailed_info", "gpu_devices", "has_gpu_data", "device_name", "device_index")
-			if cpu, ok := o["cpu"].(map[string]any); ok {
-				remove(cpu, "name", "cores", "arch")
-			}
-			if gpu, ok := o["gpu"].(map[string]any); ok {
-				remove(gpu, "count", "detailed_info")
-			}
+		if !v.Hardware || !v.Load {
+			remove(envelope, "gpu_devices", "has_gpu_data")
 		}
-		if !v.Load {
-			remove(o, "cpu", "gpu", "gpu_average_usage", "gpu_detailed_info", "gpu_devices", "has_gpu_data", "ram", "swap", "disk", "ram_percent", "swap_percent", "disk_percent", "load", "load5", "load15", "temp", "net_in", "net_out", "process", "connections", "connections_tcp", "connections_udp", "mem_used", "utilization", "temperature")
-		}
-		if !v.Traffic {
-			remove(o, "net_total_up", "net_total_down", "traffic_up", "traffic_down")
-		}
-		for _, key := range []string{"cpu", "ram", "swap", "disk", "network"} {
-			if nested, ok := o[key].(map[string]any); ok {
-				if !v.Hardware {
-					delete(nested, "total")
-				}
-				if !v.Load {
-					remove(nested, "up", "down")
-				}
-				if !v.Traffic {
-					remove(nested, "totalUp", "totalDown")
-				}
-				if len(nested) == 0 {
-					delete(o, key)
-				}
+		filter := func(row map[string]any) { record(v, row) }
+		if groups, ok := envelope["records"].(map[string]any); ok {
+			for _, rows := range groups {
+				each(rows, filter)
 			}
+		} else {
+			each(envelope["records"], filter)
 		}
 	})
 }

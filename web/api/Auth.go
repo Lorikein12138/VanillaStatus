@@ -204,7 +204,7 @@ func PrivateSiteMiddleware() gin.HandlerFunc {
 		}
 
 		// 临时访问许可
-		if hasTempAccess(c) {
+		if HasTempAccess(c) {
 			c.Next()
 			return
 		}
@@ -214,7 +214,8 @@ func PrivateSiteMiddleware() gin.HandlerFunc {
 	}
 }
 
-func hasTempAccess(c *gin.Context) bool {
+// HasTempAccess checks the current temporary share cookie and expiration.
+func HasTempAccess(c *gin.Context) bool {
 	tempKey, err := c.Cookie("temp_key")
 	if err != nil || tempKey == "" {
 		return false

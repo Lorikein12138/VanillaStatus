@@ -518,13 +518,13 @@ func renderFrame(ctx context.Context, lang string, tzOffset *int) *image.RGBA {
 			return renderDownloadProgress(progress)
 		}
 		// 如果下载失败且不在下载中，尝试使用基础字体渲染
-		if ferr != nil {
-			return renderStatusTableWithBasicFont(ctx, lang, tzOffset, ferr)
+		if ferr == nil {
+			return renderError(ferr)
 		}
-		return renderError(ferr)
+		lang = "en" // The fallback font supports ASCII only.
 	}
 
-	return renderStatusTable(ctx, lang, tzOffset, ferr)
+	return renderStatusTable(ctx, lang, tzOffset, !ready)
 }
 
 // renderDownloadProgress 渲染下载进度（使用基础字体）
@@ -628,7 +628,7 @@ type NodeStatus struct {
 }
 
 // renderStatusTable 渲染状态表格
-func renderStatusTable(ctx context.Context, lang string, tzOffset *int, fontErr error) *image.RGBA {
+func renderStatusTable(ctx context.Context, lang string, tzOffset *int, fallback bool) *image.RGBA {
 	lp := getLangPack(lang)
 
 	// 获取节点数据
@@ -659,6 +659,9 @@ func renderStatusTable(ctx context.Context, lang string, tzOffset *int, fontErr 
 	}
 	height := headerHeight + rowHeight + numRows*rowHeight + footerHeight + padding*2
 
+	if fallback {
+		height += 30
+	}
 	img := image.NewRGBA(image.Rect(0, 0, imageWidth, height))
 	fillRect(img, 0, 0, imageWidth, height, color.White)
 
@@ -666,10 +669,13 @@ func renderStatusTable(ctx context.Context, lang string, tzOffset *int, fontErr 
 
 	// 标题
 	siteName, _ := conf.GetAs[string](conf.SitenameKey, conf.DefaultSitename)
-	fontMutex.RLock()
-	boldFace := fontFaceBold
-	normalFace := fontFace
-	fontMutex.RUnlock()
+	var boldFace, normalFace font.Face
+	if !fallback {
+		fontMutex.RLock()
+		boldFace = fontFaceBold
+		normalFace = fontFace
+		fontMutex.RUnlock()
+	}
 
 	drawString(img, siteName, padding+5, y+titleFontSize, color.Black, boldFace)
 	y += headerHeight
@@ -677,6 +683,13 @@ func renderStatusTable(ctx context.Context, lang string, tzOffset *int, fontErr 
 	// 表头
 	headers := []string{lp.Server, lp.Network, lp.Online, lp.Location, lp.Virtualization, lp.Load, lp.Traffic, lp.Speed, lp.CPU, lp.Memory, lp.Disk, lp.Price, lp.Remaining}
 	colWidths := []int{130, 70, 55, 60, 90, 50, 140, 140, 70, 70, 70, 110, 80}
+	virtualizationLimit := 12
+	upPrefix, downPrefix := "↑", "↓"
+	if fallback {
+		colWidths = []int{130, 50, 55, 60, 70, 50, 120, 110, 70, 70, 70, 110, 80}
+		virtualizationLimit = 8
+		upPrefix, downPrefix = "u", "d"
+	}
 
 	// 绘制表头背景
 	fillRect(img, padding, y, imageWidth-padding*2, rowHeight, color.RGBA{245, 245, 245, 255})
@@ -724,7 +737,9 @@ func renderStatusTable(ctx context.Context, lang string, tzOffset *int, fontErr 
 		x += colWidths[3]
 
 		// 虚拟化
-		drawString(img, truncateString(node.Virtualization, 12), x, textY, color.Black, normalFace)
+		if visibility.Hardware {
+			drawString(img, truncateString(node.Virtualization, virtualizationLimit), x, textY, color.Black, normalFace)
+		}
 		x += colWidths[4]
 
 		if hasStatus && status.Online {
@@ -735,14 +750,14 @@ func renderStatusTable(ctx context.Context, lang string, tzOffset *int, fontErr 
 			x += colWidths[5]
 
 			// 流量
-			traffic := fmt.Sprintf("↑%s/↓%s", formatBytes(status.NetTotalUp), formatBytes(status.NetTotalDown))
+			traffic := upPrefix + formatBytes(status.NetTotalUp) + "/" + downPrefix + formatBytes(status.NetTotalDown)
 			if visibility.Traffic {
 				drawString(img, traffic, x, textY, color.Black, normalFace)
 			}
 			x += colWidths[6]
 
 			// 网速
-			speed := fmt.Sprintf("↑%s/↓%s", formatBytes(status.NetOut), formatBytes(status.NetIn))
+			speed := upPrefix + formatBytes(status.NetOut) + "/" + downPrefix + formatBytes(status.NetIn)
 			if visibility.Load {
 				drawString(img, speed, x, textY, color.Black, normalFace)
 			}
@@ -806,191 +821,10 @@ func renderStatusTable(ctx context.Context, lang string, tzOffset *int, fontErr 
 	drawCenteredString(img, lp.PoweredBy, imageWidth/2, y+footerFontSize, color.Gray{150}, normalFace)
 
 	// 如果字体加载失败，显示警告
-	if fontErr != nil {
+	if fallback {
 		y += 20
-		drawCenteredString(img, "Warning: Failed to load custom font", imageWidth/2, y+footerFontSize, color.RGBA{200, 100, 0, 255}, normalFace)
+		drawCenteredString(img, "Warning: Failed to load custom font. Save TTF to ./data/font.ttf", imageWidth/2, y+footerFontSize, color.RGBA{200, 100, 0, 255}, normalFace)
 	}
-
-	return img
-}
-
-// renderStatusTableWithBasicFont 使用基础字体渲染状态表格（当自定义字体下载失败时）
-func renderStatusTableWithBasicFont(ctx context.Context, lang string, tzOffset *int, fontErr error) *image.RGBA {
-	lp := getLangPack("en") // 基础字体只支持英文
-
-	// 获取节点数据
-	visibility := conf.EffectiveVisibility(false)
-	nodes, statuses, fetchErr := fetchNodeData(ctx)
-	if fetchErr != nil {
-		return renderError(fetchErr)
-	}
-
-	// 过滤隐藏节点并排序（weight 小号在前）
-	var visibleNodes []NodeInfo
-	for _, n := range nodes {
-		if !n.Hidden {
-			visibleNodes = append(visibleNodes, n)
-		}
-	}
-	sort.Slice(visibleNodes, func(i, j int) bool {
-		if visibleNodes[i].Weight != visibleNodes[j].Weight {
-			return visibleNodes[i].Weight < visibleNodes[j].Weight
-		}
-		return visibleNodes[i].Name < visibleNodes[j].Name
-	})
-
-	// 计算图像高度
-	numRows := len(visibleNodes)
-	if numRows == 0 {
-		numRows = 1
-	}
-	height := headerHeight + rowHeight + numRows*rowHeight + footerHeight + padding*2 + 30
-
-	img := image.NewRGBA(image.Rect(0, 0, imageWidth, height))
-	fillRect(img, 0, 0, imageWidth, height, color.White)
-
-	y := padding
-
-	// 标题
-	siteName, _ := conf.GetAs[string](conf.SitenameKey, conf.DefaultSitename)
-
-	drawStringBasic(img, siteName, padding+5, y+titleFontSize, color.Black)
-	y += headerHeight
-
-	// 表头
-	headers := []string{lp.Server, lp.Network, lp.Online, lp.Location, lp.Virtualization, lp.Load, lp.Traffic, lp.Speed, lp.CPU, lp.Memory, lp.Disk, lp.Price, lp.Remaining}
-	colWidths := []int{130, 50, 55, 60, 70, 50, 120, 110, 70, 70, 70, 110, 80}
-
-	// 绘制表头背景
-	fillRect(img, padding, y, imageWidth-padding*2, rowHeight, color.RGBA{245, 245, 245, 255})
-
-	x := padding + 5
-	for i, h := range headers {
-		drawStringBasic(img, h, x, y+rowHeight/2+fontSize/3, color.RGBA{100, 100, 100, 255})
-		x += colWidths[i]
-	}
-	y += rowHeight
-
-	// 数据行
-	for idx, node := range visibleNodes {
-		// 交替背景色
-		if idx%2 == 1 {
-			fillRect(img, padding, y, imageWidth-padding*2, rowHeight, color.RGBA{250, 250, 250, 255})
-		}
-
-		status, hasStatus := statuses[node.UUID]
-		x = padding + 5
-		textY := y + rowHeight/2 + fontSize/3
-
-		// 服务器名
-		drawStringBasic(img, truncateString(node.Name, 14), x, textY, color.Black)
-		x += colWidths[0]
-
-		// 网络
-		network := getNetworkTypeL(node.IPv4, node.IPv6, lp)
-		if visibility.IP {
-			drawStringBasic(img, network, x, textY, color.Black)
-		}
-		x += colWidths[1]
-
-		// 在线时间
-		if hasStatus && status.Online {
-			uptime := formatUptimeL(status.Uptime, lp)
-			drawStringBasic(img, uptime, x, textY, color.RGBA{0, 150, 0, 255})
-		} else {
-			drawStringBasic(img, lp.Offline, x, textY, color.RGBA{200, 0, 0, 255})
-		}
-		x += colWidths[2]
-
-		// 位置
-		drawStringBasic(img, getRegionShort(node.Region), x, textY, color.Black)
-		x += colWidths[3]
-
-		// 虚拟化
-		drawStringBasic(img, truncateString(node.Virtualization, 8), x, textY, color.Black)
-		x += colWidths[4]
-
-		if hasStatus && status.Online {
-			// 负载
-			if visibility.Load {
-				drawStringBasic(img, fmt.Sprintf("%.2f", status.Load), x, textY, color.Black)
-			}
-			x += colWidths[5]
-
-			// 流量
-			traffic := fmt.Sprintf("u%s/d%s", formatBytes(status.NetTotalUp), formatBytes(status.NetTotalDown))
-			if visibility.Traffic {
-				drawStringBasic(img, traffic, x, textY, color.Black)
-			}
-			x += colWidths[6]
-
-			// 网速
-			speed := fmt.Sprintf("u%s/d%s", formatBytes(status.NetOut), formatBytes(status.NetIn))
-			if visibility.Load {
-				drawStringBasic(img, speed, x, textY, color.Black)
-			}
-			x += colWidths[7]
-
-			// CPU 进度条
-			if visibility.Load {
-				drawProgressBarBasic(img, x, y+(rowHeight-progressBarH)/2, progressBarW, progressBarH, float64(status.CPU))
-			}
-			x += colWidths[8]
-
-			// 内存进度条
-			memPct := 0.0
-			if status.RamTotal > 0 {
-				memPct = float64(status.Ram) / float64(status.RamTotal) * 100
-			}
-			if visibility.Load && visibility.Hardware {
-				drawProgressBarBasic(img, x, y+(rowHeight-progressBarH)/2, progressBarW, progressBarH, memPct)
-			}
-			x += colWidths[9]
-
-			// 磁盘进度条
-			diskPct := 0.0
-			if status.DiskTotal > 0 {
-				diskPct = float64(status.Disk) / float64(status.DiskTotal) * 100
-			}
-			if visibility.Load && visibility.Hardware {
-				drawProgressBarBasic(img, x, y+(rowHeight-progressBarH)/2, progressBarW, progressBarH, diskPct)
-			}
-			x += colWidths[10]
-		} else {
-			// 离线状态显示 -
-			for i := 5; i < 11; i++ {
-				drawStringBasic(img, "-", x, textY, color.Gray{150})
-				x += colWidths[i]
-			}
-		}
-
-		// 价格
-		priceStr := formatPriceL(node.Price, node.BillingCycle, node.Currency, lp)
-		if visibility.Price {
-			drawStringBasic(img, priceStr, x, textY, color.Black)
-		}
-		x += colWidths[11]
-
-		// 剩余时间
-		remainStr := formatRemainingL(node.ExpiredAt, node.AutoRenewal, lp)
-		if visibility.Expiry {
-			drawStringBasic(img, remainStr, x, textY, color.Black)
-		}
-
-		y += rowHeight
-	}
-
-	// 页脚
-	y += 10
-	now := formatTimeWithOffset(time.Now().UTC(), tzOffset)
-	drawCenteredStringBasic(img, lp.LastUpdate+now, imageWidth/2, y+footerFontSize, color.Gray{100})
-
-	y += 25
-	drawCenteredStringBasic(img, lp.PoweredBy, imageWidth/2, y+footerFontSize, color.Gray{150})
-
-	// 显示字体加载失败警告
-	y += 20
-	drawCenteredStringBasic(img, "Warning: Failed to load custom font. Save TTF to ./data/font.ttf", imageWidth/2, y+footerFontSize, color.RGBA{200, 100, 0, 255})
 
 	return img
 }
@@ -1070,46 +904,13 @@ func drawProgressBar(img *image.RGBA, x, y, w, h int, pct float64, face font.Fac
 
 	// 百分比文字
 	text := fmt.Sprintf("%.1f%%", pct)
-	if face != nil {
-		// 计算文字宽度并居中
-		bounds, _ := font.BoundString(face, text)
-		textW := (bounds.Max.X - bounds.Min.X).Ceil()
-		textX := x + (w-textW)/2
-		textY := y + h/2 + 4
-		drawString(img, text, textX, textY, color.Black, face)
+	if face == nil {
+		face = basicFace
+		text = fmt.Sprintf("%.0f%%", pct)
 	}
-}
-
-func drawProgressBarBasic(img *image.RGBA, x, y, w, h int, pct float64) {
-	// 背景
-	fillRect(img, x, y, w, h, color.RGBA{230, 230, 230, 255})
-
-	// 选择颜色
-	var barColor color.RGBA
-	if pct < 50 {
-		barColor = color.RGBA{76, 175, 80, 255} // 绿色
-	} else if pct < 80 {
-		barColor = color.RGBA{255, 193, 7, 255} // 黄色
-	} else {
-		barColor = color.RGBA{244, 67, 54, 255} // 红色
-	}
-
-	// 进度
-	fillW := int(float64(w) * pct / 100)
-	if fillW > w {
-		fillW = w
-	}
-	if fillW > 0 {
-		fillRect(img, x, y, fillW, h, barColor)
-	}
-
-	// 百分比文字（使用基础字体）
-	text := fmt.Sprintf("%.0f%%", pct)
-	bounds, _ := font.BoundString(basicFace, text)
+	bounds, _ := font.BoundString(face, text)
 	textW := (bounds.Max.X - bounds.Min.X).Ceil()
-	textX := x + (w-textW)/2
-	textY := y + h/2 + 4
-	drawStringBasic(img, text, textX, textY, color.Black)
+	drawString(img, text, x+(w-textW)/2, y+h/2+4, color.Black, face)
 }
 
 func drawString(img *image.RGBA, s string, x, y int, c color.Color, face font.Face) {

@@ -24,8 +24,11 @@ build_frontend() {
       grep -Fq '/system-assets/' dist/index.html
     else
       npm run build
-      grep -Fq '/assets/index.' dist/index.html
+      test -f Lite-theme.json
       test -f preview.png
+      test -f dist/index.html
+      grep -Fq '/favicon.png' dist/index.html
+      grep -Fq '/assets/index.' dist/index.html
       node -e "if(require('./Lite-theme.json').version !== '1.3.1') process.exit(1)"
     fi
     grep -Fq 'vanillastatus-visibility' dist/index.html

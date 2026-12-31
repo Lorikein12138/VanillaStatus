@@ -268,7 +268,7 @@ func getNodes(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc.JsonRpcEr
 		if !ok {
 			return nil, rpc.MakeError(rpc.InvalidParams, "Node not found", params.UUID)
 		}
-		return visibility.Nodes(v, node)
+		return visibility.Node(v, node)
 	}
 	return visibility.Nodes(v, themeNodeMap(nodes))
 }
@@ -298,9 +298,10 @@ func getNodesLatestStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 	}
 	req.BindParams(&params)
 
+	isAdmin := isLoginFromCtx(ctx)
 	onlineUUIDs := agent_runtime.GetAllOnlineUUIDs()
 	if params.OnlineOnly {
-		if !isLoginFromCtx(ctx) {
+		if !isAdmin {
 			cinfo, err := clients.GetAllClientBasicInfo()
 			if err != nil {
 				return nil, rpc.MakeError(rpc.InternalError, "Failed to get client info", err.Error())
@@ -335,7 +336,7 @@ func getNodesLatestStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 	}
 
 	// Hidden 过滤
-	if !isLoginFromCtx(ctx) {
+	if !isAdmin {
 		cinfo, err := clients.GetAllClientBasicInfo()
 		if err != nil {
 			return nil, rpc.MakeError(rpc.InternalError, "Failed to get client info", err.Error())
@@ -444,11 +445,11 @@ func getNodesLatestStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *r
 		respMap[uuid] = rl
 	}
 
-	v := config.EffectiveVisibility(isLoginFromCtx(ctx))
+	v := config.EffectiveVisibility(isAdmin)
 	// 选择逻辑
 	if params.UUID != "" { // 单个
 		appendOne(params.UUID, latest[params.UUID])
-		return visibility.Records(v, respMap[params.UUID])
+		return visibility.Record(v, respMap[params.UUID])
 	}
 	selected := map[string]bool{}
 	if len(params.UUIDs) > 0 {
@@ -634,7 +635,7 @@ func getNodeRecentStatus(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rp
 		resp.Records = append(resp.Records, fr)
 	}
 	resp.Count = len(resp.Records)
-	return visibility.Records(config.EffectiveVisibility(isLogin), resp)
+	return visibility.History(config.EffectiveVisibility(isLogin), resp)
 }
 
 func calibratedUsageForClient(ctx context.Context, uuid string) (trafficledger.Usage, bool) {
