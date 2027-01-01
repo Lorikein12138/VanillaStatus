@@ -1,6 +1,7 @@
 package public
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"io"
@@ -15,13 +16,16 @@ import (
 // Match only known unmodified releases. The index size is a cheap prefilter.
 // The digest covers sorted paths, a NUL and each file's SHA-256.
 var liteThemeDigests = map[int64][]string{
-	4203: {"1dfa740623a053d2c5142531fb3db7ba272f5a0fcca9ffbc9f12adaecc37024f"}, // Lite-theme v1.3.1
-	4260: {"4b04ebc6fa2548d9819c2a2a021d0916ef304293ccfa4fa4c0146b623645816e"}, // VanillaStatus 2.4.0-r1/r2
+	4203: {
+		"1dfa740623a053d2c5142531fb3db7ba272f5a0fcca9ffbc9f12adaecc37024f", // Lite-theme v1.3.1
+		"a7c15369c71184f6a16cccbdf64c43a7fe5325d4eb04fe42f34dabe63355019b", // Lite-theme v1.3.2
+	},
+	4260: {"4b04ebc6fa2548d9819c2a2a021d0916ef304293ccfa4fa4c0146b623645816e"}, // VanillaStatus 2.4.0
 }
 
 var adaptedTheme = sync.OnceValue(func() bool {
 	index, _, ok := embeddedFileContent("bundledThemes/Lite-theme", "dist/index.html")
-	return ok && strings.Contains(string(index), "vanillastatus-visibility") && embeddedThemeVersion("bundledThemes/Lite-theme") == "1.3.1"
+	return ok && strings.Contains(string(index), "vanillastatus-visibility") && embeddedThemeVersion("bundledThemes/Lite-theme") == "1.3.2"
 })
 
 var themeDigestCache struct {
@@ -91,6 +95,11 @@ func themeDigest(root string) string {
 	return themeDigestCache.digest
 }
 
+// Keep 1.3.1 on disk to preserve local edits. Stock installs use the bundled assets.
+func shouldRefreshLiteTheme(embedded, installed string) bool {
+	return installed != "1.3.1" && embedded != "" && themeVersionNewer(embedded, installed)
+}
+
 func useAdaptedTheme(themeID, relative string) bool {
 	relative = filepath.ToSlash(filepath.Clean(relative))
 	if themeID != DefaultTheme || !strings.HasPrefix(relative, "dist/") || relative == "dist/manifest.json" || !adaptedTheme() {
@@ -103,4 +112,12 @@ func useAdaptedTheme(themeID, relative string) bool {
 	}
 	digests := liteThemeDigests[info.Size()]
 	return len(digests) > 0 && slices.Contains(digests, themeDigest(root))
+}
+
+// Keep the framework's path checks, gzip negotiation and plain-file fallback.
+func themeAsset(ctx context.Context, themeID, relative string, preferGzip bool) ([]byte, string, bool, bool, bool) {
+	if useAdaptedTheme(themeID, relative) {
+		return embeddedFileAssetWithContext(ctx, "bundledThemes/Lite-theme", relative, preferGzip)
+	}
+	return localThemeFileAssetWithContext(ctx, themeID, relative, preferGzip)
 }

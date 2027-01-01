@@ -324,7 +324,11 @@ func TestGuestVisibility(t *testing.T) {
 		}
 	}
 	_, e := adminEditSettings(context.Background(), &rpc.JsonRpcRequest{Params: map[string]any{"guest_show_load": "true"}})
-	if e == nil || e.Code != rpc.InvalidParams {
-		t.Errorf("accepted non-boolean setting: %v", e)
+	if e == nil || e.Code != rpc.InvalidParams || !strings.Contains(e.Message, "boolean") {
+		t.Errorf("expected visibility boolean validation: %v", e)
+	}
+	_, unknown := adminEditSettings(context.Background(), &rpc.JsonRpcRequest{Params: map[string]any{"guest_show_unknown": true}})
+	if unknown == nil || unknown.Code != rpc.InvalidParams || !strings.Contains(unknown.Message, "not editable") {
+		t.Errorf("unknown visibility setting bypassed the allowlist: %v", unknown)
 	}
 }

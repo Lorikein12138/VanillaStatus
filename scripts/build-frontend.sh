@@ -29,14 +29,16 @@ build_frontend() {
       test -f dist/index.html
       grep -Fq '/favicon.png' dist/index.html
       grep -Fq '/assets/index.' dist/index.html
-      node -e "if(require('./Lite-theme.json').version !== '1.3.1') process.exit(1)"
+      node -e "if(require('./Lite-theme.json').version !== '1.3.2') process.exit(1)"
     fi
     grep -Fq 'vanillastatus-visibility' dist/index.html
   )
 }
 
-build_frontend Lite-web 2.4.0 7c9e26ac34a4760d41a85e575164440b227abab1
-build_frontend Lite-theme v1.3.1 05b8a4baf9f540c268c4d3a9032d65c594ec8a71
+build_frontend Lite-web 2.4.1 66ef556c209538a3620f5bd25574c45ae7136ed1
+build_frontend Lite-theme v1.3.2 10063b7ddcffe463df992b372997bdc73ecc6436
+
+node scripts/compress-frontend-assets.mjs "$work/Lite-web/dist" "$work/Lite-theme/dist"
 
 # Replace only generated outputs after both applications have passed.
 rm -rf -- web/public/systemUI/dist web/public/bundledThemes/Lite-theme
