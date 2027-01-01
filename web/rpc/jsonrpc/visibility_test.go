@@ -188,8 +188,16 @@ func TestGuestVisibility(t *testing.T) {
 	}
 	t.Cleanup(func() { store.Close() })
 	t.Cleanup(metricstore.SwapStoreForTest(store))
-	if err := metricstore.EnsureBuiltinMetricDefinitions(ctx, store); err != nil {
-		t.Fatal(err)
+	for _, name := range []string{
+		metricstore.MetricCPU, metricstore.MetricGPU, metricstore.MetricRAM, metricstore.MetricSwap,
+		metricstore.MetricLoad, metricstore.MetricDisk, metricstore.MetricNetIn, metricstore.MetricNetOut,
+		metricstore.MetricNetTotalUp, metricstore.MetricNetTotalDown, metricstore.MetricTrafficUp, metricstore.MetricTrafficDown,
+		metricstore.MetricProcess, metricstore.MetricConnections, metricstore.MetricConnectionsUDP,
+		metricstore.MetricGPUDeviceUsage, metricstore.MetricGPUMem, metricstore.MetricGPUMemTotal, metricstore.MetricGPUTemp,
+	} {
+		if err := store.CreateMetric(ctx, metric.Definition{Name: name, Type: metric.TypeGauge, RetentionDays: 1}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	report.UpdatedAt = time.Now().Add(-time.Minute).UTC()
 	if _, err := metricstore.WriteReport(ctx, report); err != nil {
