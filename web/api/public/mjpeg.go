@@ -20,8 +20,11 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/nuomiiiii/lite/database/accounts"
 	conf "github.com/nuomiiiii/lite/pkg/config"
 	"github.com/nuomiiiii/lite/pkg/expiry"
+	"github.com/nuomiiiii/lite/pkg/rpc"
+	"github.com/nuomiiiii/lite/web/api"
 	jsonRpc "github.com/nuomiiiii/lite/web/rpc/jsonrpc"
 	"golang.org/x/image/font"
 	"golang.org/x/image/font/basicfont"
@@ -50,132 +53,134 @@ const (
 
 // 语言包
 type langPack struct {
-	Server          string
-	Network         string
-	Online          string
-	Location        string
-	Virtualization  string
-	Load            string
-	Traffic         string
-	Speed           string
-	CPU             string
-	Memory          string
-	Disk            string
-	Price           string
-	Remaining       string
-	Offline         string
-	DualStack       string
-	Day             string
-	Days            string
-	Hour            string
-	Hours           string
-	Minute          string
-	Minutes         string
-	Year            string
-	YearPlus        string
-	Month           string
-	Quarter         string
-	HalfYear        string
-	Free            string
-	OneTime         string
-	LongTerm        string
-	Expired         string
-	LastUpdate      string
-	PoweredBy       string
-	PreparingMJPEG  string
-	DownloadingFont string
-	SpeedRemaining  string
-	FontLoadFailed  string
-	SaveFontTo      string
+	Server         string
+	Network        string
+	Online         string
+	Location       string
+	Virtualization string
+	Load           string
+	Traffic        string
+	Speed          string
+	CPU            string
+	Memory         string
+	Disk           string
+	Price          string
+	Remaining      string
+	Offline        string
+	DualStack      string
+	Day            string
+	Days           string
+	Hour           string
+	Hours          string
+	Minute         string
+	Minutes        string
+	Year           string
+	YearPlus       string
+	Month          string
+	Quarter        string
+	HalfYear       string
+	Free           string
+	OneTime        string
+	LongTerm       string
+	Expired        string
+	LastUpdate     string
+	PoweredBy      string
 }
 
 var langEN = langPack{
-	Server:          "Server",
-	Network:         "Network",
-	Online:          "Uptime",
-	Location:        "Loc",
-	Virtualization:  "Virt",
-	Load:            "Load",
-	Traffic:         "Traffic",
-	Speed:           "Speed",
-	CPU:             "CPU",
-	Memory:          "Mem",
-	Disk:            "Disk",
-	Price:           "Price",
-	Remaining:       "Expire",
-	Offline:         "Offline",
-	DualStack:       "Dual",
-	Day:             "d",
-	Days:            "d",
-	Hour:            "h",
-	Hours:           "h",
-	Minute:          "m",
-	Minutes:         "m",
-	Year:            "y",
-	YearPlus:        "y+",
-	Month:           "mo",
-	Quarter:         "q",
-	HalfYear:        "6mo",
-	Free:            "Free",
-	OneTime:         "Once",
-	LongTerm:        "Long-term",
-	Expired:         "Expired",
-	LastUpdate:      "Last Update: ",
-	PoweredBy:       "Powered by 轻量.Lite",
-	PreparingMJPEG:  "Preparing MJPEG Stream",
-	DownloadingFont: "Downloading font %s / %s",
-	SpeedRemaining:  "Speed %s, %ds remaining",
-	FontLoadFailed:  "Failed to load font. Please manually download TTF file",
-	SaveFontTo:      "and save to ./data/font.ttf",
+	Server:         "Server",
+	Network:        "Network",
+	Online:         "Uptime",
+	Location:       "Loc",
+	Virtualization: "Virt",
+	Load:           "Load",
+	Traffic:        "Traffic",
+	Speed:          "Speed",
+	CPU:            "CPU",
+	Memory:         "Mem",
+	Disk:           "Disk",
+	Price:          "Price",
+	Remaining:      "Expire",
+	Offline:        "Offline",
+	DualStack:      "Dual",
+	Day:            "d",
+	Days:           "d",
+	Hour:           "h",
+	Hours:          "h",
+	Minute:         "m",
+	Minutes:        "m",
+	Year:           "y",
+	YearPlus:       "y+",
+	Month:          "mo",
+	Quarter:        "q",
+	HalfYear:       "6mo",
+	Free:           "Free",
+	OneTime:        "Once",
+	LongTerm:       "Long-term",
+	Expired:        "Expired",
+	LastUpdate:     "Last Update: ",
+	PoweredBy:      "Powered by Lite",
 }
 
 var langZH = langPack{
-	Server:          "服务器",
-	Network:         "网络",
-	Online:          "在线",
-	Location:        "位置",
-	Virtualization:  "虚拟化",
-	Load:            "负载",
-	Traffic:         "流量",
-	Speed:           "网速",
-	CPU:             "CPU",
-	Memory:          "内存",
-	Disk:            "磁盘",
-	Price:           "价格",
-	Remaining:       "剩余",
-	Offline:         "离线",
-	DualStack:       "双栈",
-	Day:             "天",
-	Days:            "天",
-	Hour:            "时",
-	Hours:           "时",
-	Minute:          "分",
-	Minutes:         "分",
-	Year:            "年",
-	YearPlus:        "年+",
-	Month:           "月",
-	Quarter:         "季",
-	HalfYear:        "半年",
-	Free:            "免费",
-	OneTime:         "一次性",
-	LongTerm:        "长期",
-	Expired:         "已过期",
-	LastUpdate:      "最后更新：",
-	PoweredBy:       "Powered by 轻量.Lite",
-	PreparingMJPEG:  "Preparing MJPEG Stream",
-	DownloadingFont: "Downloading font %s / %s",
-	SpeedRemaining:  "Speed %s, %ds remaining",
-	FontLoadFailed:  "Failed to load font. Please manually download TTF file",
-	SaveFontTo:      "and save to ./data/font.ttf",
+	Server:         "服务器",
+	Network:        "网络",
+	Online:         "在线",
+	Location:       "位置",
+	Virtualization: "虚拟化",
+	Load:           "负载",
+	Traffic:        "流量",
+	Speed:          "网速",
+	CPU:            "CPU",
+	Memory:         "内存",
+	Disk:           "磁盘",
+	Price:          "价格",
+	Remaining:      "剩余",
+	Offline:        "离线",
+	DualStack:      "双栈",
+	Day:            "天",
+	Days:           "天",
+	Hour:           "时",
+	Hours:          "时",
+	Minute:         "分",
+	Minutes:        "分",
+	Year:           "年",
+	YearPlus:       "年+",
+	Month:          "月",
+	Quarter:        "季",
+	HalfYear:       "半年",
+	Free:           "免费",
+	OneTime:        "一次性",
+	LongTerm:       "长期",
+	Expired:        "已过期",
+	LastUpdate:     "最后更新：",
+	PoweredBy:      "Powered by Lite",
+}
+
+func normalizeMjpegLang(lang string) string {
+	switch strings.ToLower(strings.TrimSpace(lang)) {
+	case "zh_cn", "zh-cn", "zh":
+		return "zh"
+	default:
+		return "en"
+	}
+}
+
+func clampMjpegTZOffset(offset int) int {
+	if offset < minMjpegTZOffset {
+		return minMjpegTZOffset
+	}
+	if offset > maxMjpegTZOffset {
+		return maxMjpegTZOffset
+	}
+	return offset
 }
 
 func getLangPack(lang string) langPack {
-	switch strings.ToLower(lang) {
-	case "zh_cn", "zh-cn", "zh":
+	if normalizeMjpegLang(lang) == "zh" {
 		return langZH
-	default:
-		return langEN
 	}
+	return langEN
 }
 
 var (
@@ -184,6 +189,7 @@ var (
 	fontReady    bool
 	fontError    error
 	fontMutex    sync.RWMutex
+	fontDrawMu   sync.Mutex
 	fontOnce     sync.Once
 
 	// 基础字体（用于下载时显示）
@@ -193,7 +199,27 @@ var (
 	downloadMutex    sync.Mutex
 	downloadProgress *DownloadProgress
 	downloading      bool
+
+	// 限制并发 MJPEG 流数量并复用短 TTL 渲染帧
+	mjpegStreamSem    = make(chan struct{}, maxConcurrentMjpegStreams)
+	mjpegFrameCacheMu sync.Mutex
+	mjpegFrameCache   = make(map[string]cachedMjpegFrame)
 )
+
+const (
+	maxConcurrentMjpegStreams = 8
+	mjpegFrameCacheTTL        = time.Second
+	maxFontZipBytes           = 32 << 20
+	maxFontFileBytes          = 32 << 20
+	fontDownloadTimeout       = 60 * time.Second
+	minMjpegTZOffset          = -12
+	maxMjpegTZOffset          = 14
+)
+
+type cachedMjpegFrame struct {
+	data    []byte
+	expires time.Time
+}
 
 type DownloadProgress struct {
 	Total      int64
@@ -317,7 +343,8 @@ func downloadFont() {
 	}
 
 	// 下载 ZIP
-	resp, err := http.Get(fontURL)
+	client := &http.Client{Timeout: fontDownloadTimeout}
+	resp, err := client.Get(fontURL)
 	if err != nil {
 		fontMutex.Lock()
 		fontError = fmt.Errorf("failed to download font: %w", err)
@@ -346,7 +373,7 @@ func downloadFont() {
 	lastBytes := int64(0)
 
 	reader := &progressReader{
-		reader: resp.Body,
+		reader: io.LimitReader(resp.Body, maxFontZipBytes+1),
 		onProgress: func(n int64) {
 			downloadMutex.Lock()
 			defer downloadMutex.Unlock()
@@ -365,6 +392,12 @@ func downloadFont() {
 	if _, err := io.Copy(&buf, reader); err != nil {
 		fontMutex.Lock()
 		fontError = fmt.Errorf("failed to download font data: %w", err)
+		fontMutex.Unlock()
+		return
+	}
+	if int64(buf.Len()) > maxFontZipBytes {
+		fontMutex.Lock()
+		fontError = fmt.Errorf("font archive exceeds maximum size")
 		fontMutex.Unlock()
 		return
 	}
@@ -404,10 +437,16 @@ func downloadFont() {
 	}
 	defer rc.Close()
 
-	fontData, err := io.ReadAll(rc)
+	fontData, err := io.ReadAll(io.LimitReader(rc, maxFontFileBytes+1))
 	if err != nil {
 		fontMutex.Lock()
 		fontError = fmt.Errorf("failed to read font from zip: %w", err)
+		fontMutex.Unlock()
+		return
+	}
+	if int64(len(fontData)) > maxFontFileBytes {
+		fontMutex.Lock()
+		fontError = fmt.Errorf("font file exceeds maximum size")
 		fontMutex.Unlock()
 		return
 	}
@@ -448,17 +487,39 @@ func (r *progressReader) Read(p []byte) (int, error) {
 
 // MjpegLiveHandler 处理 MJPEG 流请求
 func MjpegLiveHandler(c *gin.Context) {
+	sessionToken, _ := c.Cookie("session_token")
+	authHeader := c.GetHeader("Authorization")
+	tempKey, _ := c.Cookie("temp_key")
+	resolveScope := func() (string, bool) {
+		return resolveMjpegAuthScope(sessionToken, authHeader, tempKey)
+	}
+
+	scope, allowed := resolveScope()
+	if !allowed {
+		api.RespondError(c, http.StatusUnauthorized, "Unauthorized")
+		return
+	}
+
+	select {
+	case mjpegStreamSem <- struct{}{}:
+		defer func() { <-mjpegStreamSem }()
+	default:
+		c.JSON(http.StatusTooManyRequests, gin.H{"status": "error", "error": "Too many concurrent MJPEG streams"})
+		return
+	}
+
 	initFont()
 
 	// 获取参数
-	lang := c.DefaultQuery("lang", "en")
+	lang := normalizeMjpegLang(c.DefaultQuery("lang", "en"))
 	tzOffsetStr := c.DefaultQuery("tz_offset", "")
 
 	// 解析时区偏移
 	var tzOffset *int
 	if tzOffsetStr != "" {
 		if offset, err := strconv.Atoi(tzOffsetStr); err == nil {
-			tzOffset = &offset
+			clamped := clampMjpegTZOffset(offset)
+			tzOffset = &clamped
 		}
 	}
 
@@ -471,29 +532,96 @@ func MjpegLiveHandler(c *gin.Context) {
 	defer ticker.Stop()
 
 	// 立即发送第一帧
-	sendFrame(c.Writer, ctx, lang, tzOffset)
+	sendFrame(c.Writer, ctx, lang, tzOffset, scope)
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			sendFrame(c.Writer, ctx, lang, tzOffset)
+			scope, allowed := resolveScope()
+			if !allowed {
+				return
+			}
+			sendFrame(c.Writer, ctx, lang, tzOffset, scope)
 		}
 	}
 }
 
-func sendFrame(w http.ResponseWriter, ctx context.Context, lang string, tzOffset *int) {
-	img := renderFrame(ctx, lang, tzOffset)
+func resolveMjpegAuthScope(sessionToken, authHeader, tempKey string) (string, bool) {
+	if sessionToken != "" {
+		if user, err := accounts.GetUserBySession(sessionToken); err == nil && user.UUID != "" && accounts.SessionStillValid(user.UUID, sessionToken) {
+			return "admin", true
+		}
+	}
+	if api.IsSiteAPIKey(authHeader) {
+		return "admin", true
+	}
+	if api.HasValidTempShareToken(tempKey) {
+		return "temp", true
+	}
+	privateSite, err := conf.GetAs[bool](conf.PrivateSiteKey, false)
+	if err != nil || privateSite {
+		return "guest", false
+	}
+	return "guest", true
+}
+
+func mjpegCacheKey(lang string, tzOffset *int, authScope string) string {
+	tz := "server"
+	if tzOffset != nil {
+		tz = strconv.Itoa(clampMjpegTZOffset(*tzOffset))
+	}
+	return authScope + "|" + normalizeMjpegLang(lang) + "|" + tz
+}
+
+func encodedMjpegFrame(ctx context.Context, lang string, tzOffset *int, authScope string) ([]byte, error) {
+	v := conf.EffectiveVisibility(authScope == "admin")
+	key := fmt.Sprintf("%s|%v", mjpegCacheKey(lang, tzOffset, authScope), v)
+	now := time.Now()
+	mjpegFrameCacheMu.Lock()
+	if entry, ok := mjpegFrameCache[key]; ok && now.Before(entry.expires) {
+		mjpegFrameCacheMu.Unlock()
+		return entry.data, nil
+	}
+	mjpegFrameCacheMu.Unlock()
+
+	img := renderFrame(ctx, lang, tzOffset, authScope, v)
 	var buf bytes.Buffer
 	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 90}); err != nil {
+		return nil, err
+	}
+	data := buf.Bytes()
+
+	mjpegFrameCacheMu.Lock()
+	if len(mjpegFrameCache) >= 32 {
+		for k, v := range mjpegFrameCache {
+			if !now.Before(v.expires) {
+				delete(mjpegFrameCache, k)
+			}
+		}
+		if len(mjpegFrameCache) >= 32 {
+			mjpegFrameCache = make(map[string]cachedMjpegFrame)
+		}
+	}
+	mjpegFrameCache[key] = cachedMjpegFrame{
+		data:    data,
+		expires: time.Now().Add(mjpegFrameCacheTTL),
+	}
+	mjpegFrameCacheMu.Unlock()
+	return data, nil
+}
+
+func sendFrame(w http.ResponseWriter, ctx context.Context, lang string, tzOffset *int, authScope string) {
+	frame, err := encodedMjpegFrame(ctx, lang, tzOffset, authScope)
+	if err != nil {
 		return
 	}
 
 	fmt.Fprintf(w, "--frame\r\n")
 	fmt.Fprintf(w, "Content-Type: image/jpeg\r\n")
-	fmt.Fprintf(w, "Content-Length: %d\r\n\r\n", buf.Len())
-	w.Write(buf.Bytes())
+	fmt.Fprintf(w, "Content-Length: %d\r\n\r\n", len(frame))
+	_, _ = w.Write(frame)
 	fmt.Fprintf(w, "\r\n")
 
 	if f, ok := w.(http.Flusher); ok {
@@ -501,30 +629,35 @@ func sendFrame(w http.ResponseWriter, ctx context.Context, lang string, tzOffset
 	}
 }
 
-func renderFrame(ctx context.Context, lang string, tzOffset *int) *image.RGBA {
+func renderFrame(ctx context.Context, lang string, tzOffset *int, authScope string, v conf.Visibility) *image.RGBA {
 	fontMutex.RLock()
 	ready := fontReady
 	ferr := fontError
 	fontMutex.RUnlock()
 
-	// 检查是否正在下载
+	// 检查是否正在下载（在锁内值拷贝，避免与进度回调发生数据竞争）
 	downloadMutex.Lock()
 	isDownloading := downloading
-	progress := downloadProgress
+	var progressCopy DownloadProgress
+	hasProgress := false
+	if downloadProgress != nil {
+		progressCopy = *downloadProgress
+		hasProgress = true
+	}
 	downloadMutex.Unlock()
 
 	if !ready {
-		if isDownloading && progress != nil {
-			return renderDownloadProgress(progress)
+		if isDownloading && hasProgress {
+			return renderDownloadProgress(&progressCopy)
 		}
 		// 如果下载失败且不在下载中，尝试使用基础字体渲染
-		if ferr == nil {
-			return renderError(ferr)
+		if ferr != nil {
+			return renderStatusTable(ctx, lang, tzOffset, authScope, v, true)
 		}
-		lang = "en" // The fallback font supports ASCII only.
+		return renderError(ferr)
 	}
 
-	return renderStatusTable(ctx, lang, tzOffset, !ready)
+	return renderStatusTable(ctx, lang, tzOffset, authScope, v, false)
 }
 
 // renderDownloadProgress 渲染下载进度（使用基础字体）
@@ -601,14 +734,14 @@ type NodeInfo struct {
 	Region         string
 	Virtualization string
 	Price          float64
-	BillingCycle   int `json:"billing_cycle"`
+	BillingCycle   int
 	Currency       string
-	ExpiredAt      time.Time `json:"expired_at"`
-	AutoRenewal    bool      `json:"auto_renewal"`
+	ExpiredAt      time.Time
+	AutoRenewal    bool
 	Hidden         bool
 	Weight         int
-	MemTotal       int64 `json:"mem_total"`
-	DiskTotal      int64 `json:"disk_total"`
+	MemTotal       int64
+	DiskTotal      int64
 }
 
 // NodeStatus 节点状态结构
@@ -618,22 +751,24 @@ type NodeStatus struct {
 	Load         float32
 	CPU          float32
 	Ram          int64
-	RamTotal     int64 `json:"ram_total"`
+	RamTotal     int64
 	Disk         int64
-	DiskTotal    int64 `json:"disk_total"`
-	NetTotalUp   int64 `json:"net_total_up"`
-	NetTotalDown int64 `json:"net_total_down"`
-	NetIn        int64 `json:"net_in"`
-	NetOut       int64 `json:"net_out"`
+	DiskTotal    int64
+	NetTotalUp   int64
+	NetTotalDown int64
+	NetIn        int64
+	NetOut       int64
 }
 
-// renderStatusTable 渲染状态表格
-func renderStatusTable(ctx context.Context, lang string, tzOffset *int, fallback bool) *image.RGBA {
+// renderStatusTable 渲染状态表格；useBasic 为 true 时使用内置英文基础字体回退渲染。
+func renderStatusTable(ctx context.Context, lang string, tzOffset *int, authScope string, v conf.Visibility, useBasic bool) *image.RGBA {
 	lp := getLangPack(lang)
+	if useBasic {
+		lp = getLangPack("en") // 基础字体只支持英文
+	}
 
 	// 获取节点数据
-	visibility := conf.EffectiveVisibility(false)
-	nodes, statuses, fetchErr := fetchNodeData(ctx)
+	nodes, statuses, fetchErr := fetchNodeData(ctx, authScope)
 	if fetchErr != nil {
 		return renderError(fetchErr)
 	}
@@ -641,7 +776,7 @@ func renderStatusTable(ctx context.Context, lang string, tzOffset *int, fallback
 	// 过滤隐藏节点并排序（weight 小号在前）
 	var visibleNodes []NodeInfo
 	for _, n := range nodes {
-		if !n.Hidden {
+		if !n.Hidden || authScope == "admin" {
 			visibleNodes = append(visibleNodes, n)
 		}
 	}
@@ -658,10 +793,10 @@ func renderStatusTable(ctx context.Context, lang string, tzOffset *int, fallback
 		numRows = 1
 	}
 	height := headerHeight + rowHeight + numRows*rowHeight + footerHeight + padding*2
-
-	if fallback {
+	if useBasic {
 		height += 30
 	}
+
 	img := image.NewRGBA(image.Rect(0, 0, imageWidth, height))
 	fillRect(img, 0, 0, imageWidth, height, color.White)
 
@@ -670,7 +805,7 @@ func renderStatusTable(ctx context.Context, lang string, tzOffset *int, fallback
 	// 标题
 	siteName, _ := conf.GetAs[string](conf.SitenameKey, conf.DefaultSitename)
 	var boldFace, normalFace font.Face
-	if !fallback {
+	if !useBasic {
 		fontMutex.RLock()
 		boldFace = fontFaceBold
 		normalFace = fontFace
@@ -683,11 +818,11 @@ func renderStatusTable(ctx context.Context, lang string, tzOffset *int, fallback
 	// 表头
 	headers := []string{lp.Server, lp.Network, lp.Online, lp.Location, lp.Virtualization, lp.Load, lp.Traffic, lp.Speed, lp.CPU, lp.Memory, lp.Disk, lp.Price, lp.Remaining}
 	colWidths := []int{130, 70, 55, 60, 90, 50, 140, 140, 70, 70, 70, 110, 80}
-	virtualizationLimit := 12
+	virtMaxLen := 12
 	upPrefix, downPrefix := "↑", "↓"
-	if fallback {
+	if useBasic {
 		colWidths = []int{130, 50, 55, 60, 70, 50, 120, 110, 70, 70, 70, 110, 80}
-		virtualizationLimit = 8
+		virtMaxLen = 8
 		upPrefix, downPrefix = "u", "d"
 	}
 
@@ -717,8 +852,8 @@ func renderStatusTable(ctx context.Context, lang string, tzOffset *int, fallback
 		x += colWidths[0]
 
 		// 网络
-		network := getNetworkTypeL(node.IPv4, node.IPv6, lp)
-		if visibility.IP {
+		if v.IP {
+			network := getNetworkTypeL(node.IPv4, node.IPv6, lp)
 			drawString(img, network, x, textY, color.Black, normalFace)
 		}
 		x += colWidths[1]
@@ -737,54 +872,54 @@ func renderStatusTable(ctx context.Context, lang string, tzOffset *int, fallback
 		x += colWidths[3]
 
 		// 虚拟化
-		if visibility.Hardware {
-			drawString(img, truncateString(node.Virtualization, virtualizationLimit), x, textY, color.Black, normalFace)
+		if v.Hardware {
+			drawString(img, truncateString(node.Virtualization, virtMaxLen), x, textY, color.Black, normalFace)
 		}
 		x += colWidths[4]
 
 		if hasStatus && status.Online {
 			// 负载
-			if visibility.Load {
+			if v.Load {
 				drawString(img, fmt.Sprintf("%.2f", status.Load), x, textY, color.Black, normalFace)
 			}
 			x += colWidths[5]
 
 			// 流量
-			traffic := upPrefix + formatBytes(status.NetTotalUp) + "/" + downPrefix + formatBytes(status.NetTotalDown)
-			if visibility.Traffic {
+			if v.Traffic {
+				traffic := fmt.Sprintf("%s%s/%s%s", upPrefix, formatBytes(status.NetTotalUp), downPrefix, formatBytes(status.NetTotalDown))
 				drawString(img, traffic, x, textY, color.Black, normalFace)
 			}
 			x += colWidths[6]
 
 			// 网速
-			speed := upPrefix + formatBytes(status.NetOut) + "/" + downPrefix + formatBytes(status.NetIn)
-			if visibility.Load {
+			if v.Load {
+				speed := fmt.Sprintf("%s%s/%s%s", upPrefix, formatBytes(status.NetOut), downPrefix, formatBytes(status.NetIn))
 				drawString(img, speed, x, textY, color.Black, normalFace)
 			}
 			x += colWidths[7]
 
 			// CPU 进度条
-			if visibility.Load {
+			if v.Load {
 				drawProgressBar(img, x, y+(rowHeight-progressBarH)/2, progressBarW, progressBarH, float64(status.CPU), normalFace)
 			}
 			x += colWidths[8]
 
 			// 内存进度条
-			memPct := 0.0
-			if status.RamTotal > 0 {
-				memPct = float64(status.Ram) / float64(status.RamTotal) * 100
-			}
-			if visibility.Load && visibility.Hardware {
+			if v.Load && v.Hardware {
+				memPct := 0.0
+				if status.RamTotal > 0 {
+					memPct = float64(status.Ram) / float64(status.RamTotal) * 100
+				}
 				drawProgressBar(img, x, y+(rowHeight-progressBarH)/2, progressBarW, progressBarH, memPct, normalFace)
 			}
 			x += colWidths[9]
 
 			// 磁盘进度条
-			diskPct := 0.0
-			if status.DiskTotal > 0 {
-				diskPct = float64(status.Disk) / float64(status.DiskTotal) * 100
-			}
-			if visibility.Load && visibility.Hardware {
+			if v.Load && v.Hardware {
+				diskPct := 0.0
+				if status.DiskTotal > 0 {
+					diskPct = float64(status.Disk) / float64(status.DiskTotal) * 100
+				}
 				drawProgressBar(img, x, y+(rowHeight-progressBarH)/2, progressBarW, progressBarH, diskPct, normalFace)
 			}
 			x += colWidths[10]
@@ -797,15 +932,15 @@ func renderStatusTable(ctx context.Context, lang string, tzOffset *int, fallback
 		}
 
 		// 价格
-		priceStr := formatPriceL(node.Price, node.BillingCycle, node.Currency, lp)
-		if visibility.Price {
+		if v.Price {
+			priceStr := formatPriceL(node.Price, node.BillingCycle, node.Currency, lp)
 			drawString(img, priceStr, x, textY, color.Black, normalFace)
 		}
 		x += colWidths[11]
 
 		// 剩余时间
-		remainStr := formatRemainingL(node.ExpiredAt, node.AutoRenewal, lp)
-		if visibility.Expiry {
+		if v.Expiry {
+			remainStr := formatRemainingL(node.ExpiredAt, node.AutoRenewal, lp)
 			drawString(img, remainStr, x, textY, color.Black, normalFace)
 		}
 
@@ -821,41 +956,113 @@ func renderStatusTable(ctx context.Context, lang string, tzOffset *int, fallback
 	drawCenteredString(img, lp.PoweredBy, imageWidth/2, y+footerFontSize, color.Gray{150}, normalFace)
 
 	// 如果字体加载失败，显示警告
-	if fallback {
+	if useBasic {
 		y += 20
-		drawCenteredString(img, "Warning: Failed to load custom font. Save TTF to ./data/font.ttf", imageWidth/2, y+footerFontSize, color.RGBA{200, 100, 0, 255}, normalFace)
+		drawCenteredString(img, "Warning: Failed to load custom font. Save TTF to ./data/font.ttf", imageWidth/2, y+footerFontSize, color.RGBA{200, 100, 0, 255}, nil)
 	}
 
 	return img
 }
 
-// Decode the same projected JSON that an anonymous HTTP caller receives.
-// This handles typed default DTOs and responses with omitted keys alike.
-func fetchNodeData(ctx context.Context) ([]NodeInfo, map[string]NodeStatus, error) {
-	decode := func(method string, target any) error {
-		response := jsonRpc.OnInternalRequest(ctx, "guest", method, nil)
-		if response.Error != nil {
-			return fmt.Errorf("%s", response.Error.Message)
+// fetchNodeData 获取节点数据
+func fetchNodeData(ctx context.Context, authScope string) ([]NodeInfo, map[string]NodeStatus, error) {
+	nodes := make([]NodeInfo, 0)
+	statuses := make(map[string]NodeStatus)
+
+	callRPC := func(method string) *rpc.JsonRpcResponse {
+		switch authScope {
+		case "admin":
+			return jsonRpc.OnInternalRequest(ctx, "admin", method, nil)
+		case "temp":
+			return jsonRpc.OnInternalRequestWithTempShare(ctx, method, nil)
+		default:
+			return jsonRpc.OnInternalRequest(ctx, "guest", method, nil)
 		}
-		raw, err := json.Marshal(response.Result)
+	}
+
+	// 调用 common:getNodes (通过 api_rpc 进行权限控制)
+	nodesResp := callRPC("common:getNodes")
+	if nodesResp != nil && nodesResp.Error != nil {
+		return nodes, statuses, fmt.Errorf("%v", nodesResp.Error.Message)
+	}
+	if nodesResp != nil {
+		res, err := mjpegRows[jsonRpc.ThemeNode](nodesResp.Result)
 		if err != nil {
-			return err
+			return nodes, statuses, err
 		}
-		return json.Unmarshal(raw, target)
+		for _, node := range res {
+			nodes = append(nodes, nodeInfoFromThemeNode(node))
+		}
 	}
-	var byID map[string]NodeInfo
-	if err := decode("common:getNodes", &byID); err != nil {
-		return nil, nil, err
+
+	// 调用 common:getNodesLatestStatus (通过 api_rpc 进行权限控制)
+	statusResp := callRPC("common:getNodesLatestStatus")
+	if statusResp != nil && statusResp.Error != nil {
+		return nodes, statuses, fmt.Errorf("%v", statusResp.Error.Message)
 	}
-	var statuses map[string]NodeStatus
-	if err := decode("common:getNodesLatestStatus", &statuses); err != nil {
-		return nil, nil, err
-	}
-	nodes := make([]NodeInfo, 0, len(byID))
-	for _, node := range byID {
-		nodes = append(nodes, node)
+	if statusResp != nil {
+		res, err := mjpegRows[jsonRpc.NodeLatestStatus](statusResp.Result)
+		if err != nil {
+			return nodes, statuses, err
+		}
+		for uuid, s := range res {
+			statuses[uuid] = NodeStatus{
+				Online:       s.Online,
+				Uptime:       s.Uptime,
+				Load:         s.Load,
+				CPU:          s.Cpu,
+				Ram:          s.Ram,
+				RamTotal:     s.RamTotal,
+				Disk:         s.Disk,
+				DiskTotal:    s.DiskTotal,
+				NetTotalUp:   s.NetTotalUp,
+				NetTotalDown: s.NetTotalDown,
+				NetIn:        s.NetIn,
+				NetOut:       s.NetOut,
+			}
+		}
 	}
 	return nodes, statuses, nil
+}
+
+// Default RPC results are typed. Restricted responses omit fields and use JSON numbers.
+func mjpegRows[T any](value any) (map[string]T, error) {
+	if rows, ok := value.(map[string]T); ok {
+		return rows, nil
+	}
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
+	}
+	var rows map[string]T
+	if err := json.Unmarshal(raw, &rows); err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
+func nodeInfoFromThemeNode(node jsonRpc.ThemeNode) NodeInfo {
+	var expiredAt time.Time
+	if node.ExpiredAt != nil {
+		expiredAt = node.ExpiredAt.UTC()
+	}
+	return NodeInfo{
+		UUID:           node.UUID,
+		Name:           node.Name,
+		IPv4:           node.IPv4,
+		IPv6:           node.IPv6,
+		Region:         node.Region,
+		Virtualization: node.Virtualization,
+		Price:          node.Price,
+		BillingCycle:   node.BillingCycle,
+		Currency:       node.Currency,
+		ExpiredAt:      expiredAt,
+		AutoRenewal:    node.AutoRenewal,
+		Hidden:         node.Hidden,
+		Weight:         node.Weight,
+		MemTotal:       node.MemTotal,
+		DiskTotal:      node.DiskTotal,
+	}
 }
 
 // 绘图辅助函数
@@ -903,14 +1110,29 @@ func drawProgressBar(img *image.RGBA, x, y, w, h int, pct float64, face font.Fac
 	}
 
 	// 百分比文字
-	text := fmt.Sprintf("%.1f%%", pct)
 	if face == nil {
-		face = basicFace
-		text = fmt.Sprintf("%.0f%%", pct)
+		text := fmt.Sprintf("%.0f%%", pct)
+		bounds, _ := font.BoundString(basicFace, text)
+		textW := (bounds.Max.X - bounds.Min.X).Ceil()
+		drawStringBasic(img, text, x+(w-textW)/2, y+h/2+4, color.Black)
+		return
 	}
+	text := fmt.Sprintf("%.1f%%", pct)
+	fontDrawMu.Lock()
 	bounds, _ := font.BoundString(face, text)
 	textW := (bounds.Max.X - bounds.Min.X).Ceil()
-	drawString(img, text, x+(w-textW)/2, y+h/2+4, color.Black, face)
+	drawStringWithFaceUnlocked(img, text, x+(w-textW)/2, y+h/2+4, color.Black, face)
+	fontDrawMu.Unlock()
+}
+
+func drawStringWithFaceUnlocked(img *image.RGBA, s string, x, y int, c color.Color, face font.Face) {
+	d := &font.Drawer{
+		Dst:  img,
+		Src:  image.NewUniform(c),
+		Face: face,
+		Dot:  fixed.Point26_6{X: fixed.I(x), Y: fixed.I(y)},
+	}
+	d.DrawString(s)
 }
 
 func drawString(img *image.RGBA, s string, x, y int, c color.Color, face font.Face) {
@@ -919,14 +1141,9 @@ func drawString(img *image.RGBA, s string, x, y int, c color.Color, face font.Fa
 		drawStringBasic(img, s, x, y, c)
 		return
 	}
-
-	d := &font.Drawer{
-		Dst:  img,
-		Src:  image.NewUniform(c),
-		Face: face,
-		Dot:  fixed.Point26_6{X: fixed.I(x), Y: fixed.I(y)},
-	}
-	d.DrawString(s)
+	fontDrawMu.Lock()
+	drawStringWithFaceUnlocked(img, s, x, y, c, face)
+	fontDrawMu.Unlock()
 }
 
 func drawCenteredString(img *image.RGBA, s string, centerX, y int, c color.Color, face font.Face) {
@@ -935,18 +1152,11 @@ func drawCenteredString(img *image.RGBA, s string, centerX, y int, c color.Color
 		drawCenteredStringBasic(img, s, centerX, y, c)
 		return
 	}
-
+	fontDrawMu.Lock()
 	bounds, _ := font.BoundString(face, s)
 	textW := (bounds.Max.X - bounds.Min.X).Ceil()
-	x := centerX - textW/2
-
-	d := &font.Drawer{
-		Dst:  img,
-		Src:  image.NewUniform(c),
-		Face: face,
-		Dot:  fixed.Point26_6{X: fixed.I(x), Y: fixed.I(y)},
-	}
-	d.DrawString(s)
+	drawStringWithFaceUnlocked(img, s, centerX-textW/2, y, c, face)
+	fontDrawMu.Unlock()
 }
 
 // drawStringBasic 使用基础字体渲染字符串
@@ -1086,7 +1296,7 @@ func formatTimeWithOffset(t time.Time, tzOffset *int) string {
 	var tzName string
 
 	if tzOffset != nil {
-		offset := *tzOffset
+		offset := clampMjpegTZOffset(*tzOffset)
 		loc = time.FixedZone(fmt.Sprintf("UTC%+d", offset), offset*3600)
 		if offset >= 0 {
 			tzName = fmt.Sprintf("GMT+%d", offset)

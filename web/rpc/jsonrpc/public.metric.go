@@ -174,8 +174,6 @@ func publicQueryMetrics(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc
 		return nil, rpc.MakeError(rpc.InvalidParams, "metric_keys is required", nil)
 	}
 
-	v := config.EffectiveVisibility(isLoginFromCtx(ctx))
-	metricKeys = slices.DeleteFunc(metricKeys, func(key string) bool { return !visibility.Metric(v, key) })
 	end := metricQueryTimeOrDefault(firstMetricQueryTime(params.End, params.EndTime), time.Now().UTC())
 	startFallback := end.Add(-metricQueryHours(params.Hours))
 	start := metricQueryTimeOrDefault(firstMetricQueryTime(params.Start, params.StartTime), startFallback)
@@ -186,6 +184,26 @@ func publicQueryMetrics(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc
 	entityIDs, rpcErr := publicMetricEntityIDs(ctx, normalizeStringList(params.EntityIDs, []string{params.EntityID}))
 	if rpcErr != nil {
 		return nil, rpcErr
+	}
+
+	isLogin := isLoginFromCtx(ctx)
+	v := config.EffectiveVisibility(isLogin)
+	metricKeys = slices.DeleteFunc(metricKeys, func(key string) bool { return !visibility.Metric(v, key) })
+	const (
+		maxAnonymousMetricWindow       = 90 * 24 * time.Hour
+		maxAnonymousMetricSeriesBudget = 64
+		maxAnonymousMetricPoints       = 2000
+	)
+	if !isLogin {
+		if end.Sub(start) > maxAnonymousMetricWindow {
+			return nil, rpc.MakeError(rpc.InvalidParams, "query window exceeds anonymous limit", nil)
+		}
+		if len(metricKeys)*maxInt(1, len(entityIDs)) > maxAnonymousMetricSeriesBudget {
+			return nil, rpc.MakeError(rpc.InvalidParams, "requested series count exceeds anonymous limit", nil)
+		}
+		forceTrue := true
+		params.Downsample = &forceTrue
+		params.ServerDownsample = &forceTrue
 	}
 
 	downsample := true
@@ -241,7 +259,13 @@ func publicQueryMetrics(ctx context.Context, req *rpc.JsonRpcRequest) (any, *rpc
 		if err != nil {
 			return nil, rpc.MakeError(rpc.InvalidParams, err.Error(), nil)
 		}
+		if !isLogin && maxPoints > maxAnonymousMetricPoints {
+			maxPoints = maxAnonymousMetricPoints
+		}
 		metricDownsample := resolveMetricDownsample(metricKey, params)
+		if !isLogin {
+			metricDownsample = true
+		}
 		algorithm := resolveMetricAggregation(metricKey, params)
 		metricFillEmpty := resolveMetricFillEmpty(params)
 
@@ -363,6 +387,20 @@ func publicGetPingMetricStats(ctx context.Context, req *rpc.JsonRpcRequest) (any
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
+	isLogin := isLoginFromCtx(ctx)
+	const (
+		maxAnonymousPingStatsWindow   = 90 * 24 * time.Hour
+		maxAnonymousPingStatsEntities = 64
+		maxAnonymousPingStatsPoints   = 2000
+	)
+	if !isLogin {
+		if end.Sub(start) > maxAnonymousPingStatsWindow {
+			return nil, rpc.MakeError(rpc.InvalidParams, "query window exceeds anonymous limit", nil)
+		}
+		if len(entityIDs) > maxAnonymousPingStatsEntities {
+			return nil, rpc.MakeError(rpc.InvalidParams, "requested entity count exceeds anonymous limit", nil)
+		}
+	}
 	if len(entityIDs) == 0 {
 		return publicPingMetricStatsResponse{
 			Start: start.UTC(),
@@ -391,6 +429,9 @@ func publicGetPingMetricStats(ctx context.Context, req *rpc.JsonRpcRequest) (any
 	if maxPoints <= 0 {
 		maxPoints = defaultMetricQueryPoints
 	}
+	if !isLogin && maxPoints > maxAnonymousPingStatsPoints {
+		maxPoints = maxAnonymousPingStatsPoints
+	}
 	now := time.Now().UTC()
 	interval := metricDownsampleInterval(end.Sub(start), maxPoints)
 	interval = store.CompatibleSeriesIntervalForMetric(ctx, metricstore.MetricPingLatency, start, now, interval)
@@ -409,18 +450,14 @@ func publicGetPingMetricStats(ctx context.Context, req *rpc.JsonRpcRequest) (any
 			PreserveSeries: true,
 		})
 	}
-	summaries, err := store.PingSeriesSummaryBatch(ctx, queries, now)
+	summaries, windows, err := store.PingSeriesSummaryWithDistributionsBatch(ctx, queries, now)
 	if err != nil {
 		return nil, rpc.MakeError(rpc.InternalError, "Failed to query ping stats: "+err.Error(), nil)
 	}
 	stats := make([]publicPingMetricTaskStats, 0)
 	for index, entityID := range entityIDs {
 		groups := publicPingMetricGroupsFromSummary(summaries[index])
-		window, err := store.PingTaskDistributions(ctx, entityID, start, end, now)
-		if err != nil {
-			return nil, rpc.MakeError(rpc.InternalError, "Failed to query ping stats: "+err.Error(), nil)
-		}
-		groups.Window = window
+		groups.Window = windows[index]
 		entityStats := publicPingStatsFromAggregateGroups(entityID, groups, taskMap, taskFilter)
 		stats = append(stats, entityStats...)
 	}
@@ -865,9 +902,8 @@ func publicPingStatsFromAggregateGroups(entityID string, groups publicPingMetric
 		stat.Name = task.Name
 		stat.Type = task.Type
 		stat.Interval = task.Interval
-		if p50 != nil && p99 != nil && *p50 > 0 && *p99 >= *p50 {
-			adjustedBase := math.Max(math.Min(*p50, 50.0), 10.0)
-			stat.P99P50Ratio = (*p99 - *p50) / adjustedBase
+		if valid > 0 && p50 != nil && p99 != nil {
+			stat.P99P50Ratio = pingVolatility(*p50, *p99)
 		}
 		out = append(out, stat)
 	}
@@ -876,6 +912,16 @@ func publicPingStatsFromAggregateGroups(entityID string, groups publicPingMetric
 		return out[i].TaskID < out[j].TaskID
 	})
 	return out
+}
+
+// pingVolatility normalizes the P99-P50 spread by a baseline clamped to
+// 10-50 ms, so a valid zero median still captures latency spikes.
+func pingVolatility(p50, p99 float64) float64 {
+	if p50 >= 0 && p99 >= p50 {
+		adjustedBase := math.Max(math.Min(p50, 50.0), 10.0)
+		return (p99 - p50) / adjustedBase
+	}
+	return 0
 }
 
 func normalizePingMetricTaskIDs(taskID any, taskIDs []any) map[string]bool {

@@ -16,7 +16,7 @@
 
 ## 项目概述
 
-VanillaStatus 基于 [Lite 2.4.0](https://github.com/nuomiiiii/Lite/releases/tag/2.4.0) 二次开发。你可以在同一块面板上查看服务器状态、历史负载和网络质量，并决定是否公开套餐带宽、流量、价格和到期时间。
+VanillaStatus 基于 [Lite 2.4.1](https://github.com/nuomiiiii/Lite/releases/tag/2.4.1) 二次开发。你可以在同一块面板上查看服务器状态、历史负载和网络质量，并决定是否公开套餐带宽、流量、价格和到期时间。
 
 > [!IMPORTANT]
 > **首次公开站点前，请检查访客可见性。** 升级默认沿用 Lite 的公开范围。如需隐藏账单，请在后台「站点设置 → 访问设置」分别关闭「账单价格与计费周期」和「到期时间与自动续费」。每项开关修改后即时保存。
@@ -34,8 +34,8 @@ VanillaStatus 基于 [Lite 2.4.0](https://github.com/nuomiiiii/Lite/releases/tag
 | 组件 | 技术 |
 | --- | --- |
 | 后端 | Go 1.26.10、Gin、GORM |
-| 管理界面 | Lite Web 2.4.0、React 19、TypeScript、Vite |
-| 公开状态页 | Lite Theme 1.3.1 |
+| 管理界面 | Lite Web 2.4.1、React 19、TypeScript、Vite |
+| 公开状态页 | Lite Theme 1.3.2 |
 | 主数据库 | SQLite |
 | 监控数据 | 默认使用 SQLite，也可接入 MySQL 或 PostgreSQL |
 | 容器部署 | Docker Compose、Docker Hub |
@@ -98,7 +98,7 @@ docker compose logs --tail 50 vanillastatus
 
 ### 主题
 
-默认 Lite Theme 根据实际可见的字段渲染。已安装的官方 Lite Theme 1.3.1 如匹配原版文件指纹，会使用内置适配资源，并保留本地主题文件和 PWA 配置。
+默认 Lite Theme 根据实际可见的字段渲染。已安装的官方 Lite Theme 1.3.1、1.3.2 如匹配原版文件指纹，会使用内置适配资源，并保留本地主题文件和 PWA 配置。
 
 第三方主题可通过 `/api/public` 的 `data.visibility` 或 RPC `common:getPublicInfo` 的 `visibility` 读取当前有效权限，并按字段处理缺失值。Glass 等独立主题在后台安装和维护，文件位于 `/app/data/theme`。
 
@@ -107,6 +107,8 @@ docker compose logs --tail 50 vanillastatus
 ## 升级与回滚
 
 ### 升级
+
+Lite 2.4.1 已移除从 Komari 直接迁移的向导、旧数据库和备份接管，以及 `KOMARI_*` 环境变量支持。从 VanillaStatus 2.4.0 升级时，继续使用现有的 Lite 数据目录。全新安装默认关闭远程管理和 MCP。
 
 1. 记录当前镜像 ID，并保留旧镜像。停止服务后备份 Compose 配置和整个数据目录。使用外部监控数据库时也请单独备份数据库。
 
@@ -134,7 +136,7 @@ docker compose up -d --pull never vanillastatus
 
 ## 开发与构建
 
-后端基线为 Lite 2.4.0 的 [`01bf90c5`](https://github.com/nuomiiiii/Lite/commit/01bf90c55d8a53891ae778bdda2205dba880bcf4)。前端脚本校验固定的 [Lite Web 2.4.0](https://github.com/nuomiiiii/Lite-web/tree/2.4.0) 与 [Lite Theme 1.3.1](https://github.com/nuomiiiii/Lite-theme/tree/v1.3.1) 提交，应用 `patches/` 下的补丁，然后测试并生成 Go 嵌入资源。
+后端基线为 Lite 2.4.1 的 [`b5945633`](https://github.com/nuomiiiii/Lite/commit/b59456338f964258423bd041f01fa48fd372e7b0)。前端脚本校验固定的 [Lite Web 2.4.1](https://github.com/nuomiiiii/Lite-web/tree/2.4.1) 与 [Lite Theme 1.3.2](https://github.com/nuomiiiii/Lite-theme/tree/v1.3.2) 提交，应用 `patches/` 下的补丁，然后测试并生成 Go 嵌入资源。
 
 ### 本地运行
 
@@ -171,7 +173,7 @@ docker compose up -d --pull never vanillastatus
 
 ## 版本与发布
 
-版本号采用 `<Lite 基线>-r<修订号>`。同一基线从 `r1` 开始递增，例如 `2.4.0-r1`、`2.4.0-r2`。更换 Lite 基线后重新从 `r1` 开始。已发布版本以 [GitHub Releases](https://github.com/Lorikein12138/VanillaStatus/releases) 为准。
+版本号采用 `<Lite 基线>-r<修订号>`。同一基线从 `r1` 开始递增，例如 `2.4.1-r1`、`2.4.1-r2`。更换 Lite 基线后重新从 `r1` 开始。已发布版本以 [GitHub Releases](https://github.com/Lorikein12138/VanillaStatus/releases) 为准。
 
 代码通过 PR 合入 `master`。提交与 PR 标题沿用 `type(scope): 中文说明`。
 
