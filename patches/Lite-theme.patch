@@ -899,19 +899,6 @@ index bd12995..fdf5f26 100644
    assert.equal(daysUntilTrafficReset(18, dayBefore), 1)
  })
 
-diff --git a/tests/theme-settings.test.ts b/tests/theme-settings.test.ts
-index f86ec97..a4b1962 100644
---- a/tests/theme-settings.test.ts
-+++ b/tests/theme-settings.test.ts
-@@ -20,7 +20,7 @@ test("publishes the independent Lite-Theme identity", () => {
-   assert.equal(existsSync(new URL("../komari-theme.json", import.meta.url)), false)
-   assert.equal(manifest.name, "Lite-Theme")
-   assert.equal(manifest.short, "lite-theme")
--  assert.equal(manifest.version, "1.3.0")
-+  assert.equal(manifest.version, "1.3.1")
-   assert.equal(manifest.author, "Nomi")
-   assert.equal(manifest.url, "https://github.com/nuomiiiii/Lite-theme")
-   assert.equal(manifest.preview, "preview.png")
 diff --git a/src/lib/theme-home-sort.ts b/src/lib/theme-home-sort.ts
 index 53e765e..1de1d30 100644
 --- a/src/lib/theme-home-sort.ts

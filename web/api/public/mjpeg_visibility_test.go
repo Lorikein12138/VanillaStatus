@@ -29,16 +29,22 @@ func TestMJPEGUsesGuestProjection(t *testing.T) {
 	if err := config.SetMany(map[string]any{"guest_show_price": false, "guest_show_traffic": false}); err != nil {
 		t.Fatal(err)
 	}
-	nodes, statuses, err := fetchNodeData(context.Background())
+	nodes, statuses, err := fetchNodeData(context.Background(), "guest")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(nodes) != 1 || nodes[0].Name != "visible" || nodes[0].Price != 0 || statuses[id].NetTotalDown != 0 || statuses[id].CPU != 24 {
 		t.Fatalf("unexpected guest data: %+v, %+v", nodes, statuses)
 	}
+	// The temporary share can open a private site, but uses the guest field policy.
+	sharedNodes, sharedStatuses, err := fetchNodeData(t.Context(), "temp")
+	if err != nil || len(sharedNodes) != 1 || sharedNodes[0].Price != 0 || sharedStatuses[id].NetTotalDown != 0 || sharedStatuses[id].CPU != 24 {
+		t.Fatalf("temporary share bypassed the guest projection or lost allowed fields: %v", err)
+	}
 	// Both font paths must consume the same anonymous projection.
-	normal := renderStatusTable(context.Background(), "en", nil, false)
-	fallback := renderStatusTable(context.Background(), "en", nil, true)
+	v := config.EffectiveVisibility(false)
+	normal := renderStatusTable(context.Background(), "en", nil, "guest", v, false)
+	fallback := renderStatusTable(context.Background(), "en", nil, "guest", v, true)
 	if normal.Bounds().Dx() != imageWidth || fallback.Bounds().Dy() != normal.Bounds().Dy()+30 {
 		t.Fatal("unexpected status table or missing font warning")
 	}

@@ -30,9 +30,12 @@ runs:
     - name: Pack frontend artifact
       if: ${{ inputs.artifact-name != '' }}
       shell: bash
+      env:
+        ARTIFACT_NAME: ${{ inputs.artifact-name }}
       run: |
         set -euxo pipefail
-        tar -czf "$RUNNER_TEMP/${{ inputs.artifact-name }}.tar.gz" -C web/public \
+        [[ "$ARTIFACT_NAME" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "Invalid artifact-name: $ARTIFACT_NAME" >&2; exit 1; }
+        tar -czf "$RUNNER_TEMP/${ARTIFACT_NAME}.tar.gz" -C web/public \
           systemUI bundledThemes/Lite-theme
 
     - name: Upload frontend artifact

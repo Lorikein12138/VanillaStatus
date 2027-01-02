@@ -161,7 +161,7 @@ func Nodes(v config.Visibility, value any) (any, *rpc.JsonRpcError) {
 
 func record(v config.Visibility, o map[string]any) {
 	if !v.Hardware {
-		remove(o, "mem_total", "ram_total", "swap_total", "disk_total", "ram_percent", "swap_percent", "disk_percent", "gpu_count", "gpu_detailed_info")
+		remove(o, "mem_total", "ram_total", "swap_total", "disk_total", "ram_percent", "swap_percent", "disk_percent", "gpu_count", "gpu_detailed_info", "gpu_devices")
 		if cpu, ok := o["cpu"].(map[string]any); ok {
 			remove(cpu, "name", "cores", "arch")
 		}

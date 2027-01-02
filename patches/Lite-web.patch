@@ -1,5 +1,5 @@
 diff --git a/index.html b/index.html
-index e44b956..a64ef3b 100644
+index a54e0b1..7a6c983 100644
 --- a/index.html
 +++ b/index.html
 @@ -1,6 +1,7 @@
@@ -9,7 +9,7 @@ index e44b956..a64ef3b 100644
 +    <meta name="vanillastatus-visibility" content="1" />
      <meta charset="UTF-8" />
      <link rel="shortcut icon" href="/favicon.png?v=lite-icon-0e86dd" type="image/png" />
-     <meta name="description" content="轻量.Lite丨更适合MJJ的养老探针" />
+     <meta name="description" content="Lite丨更适合MJJ的养老探针" />
 diff --git a/src/components/admin/SettingsChrome.tsx b/src/components/admin/SettingsChrome.tsx
 index c445bc4..4fa1cba 100644
 --- a/src/components/admin/SettingsChrome.tsx
@@ -103,7 +103,7 @@ index 8eaaabe..cb86951 100644
        "heading_description": "管理網站資訊、存取方式、嵌入自訂程式碼與資料備份。",
        "load_error": "暫時無法載入網站設定。",
 diff --git a/src/pages/admin/auditLogMessage.ts b/src/pages/admin/auditLogMessage.ts
-index af21f22..d7ec4a4 100644
+index 28401b8..eb85545 100644
 --- a/src/pages/admin/auditLogMessage.ts
 +++ b/src/pages/admin/auditLogMessage.ts
 @@ -1,3 +1,5 @@
@@ -112,9 +112,9 @@ index af21f22..d7ec4a4 100644
  const SETTING_LABEL: Record<string, string> = {
    admin_default_page_size: "settings.general.admin_default_page_size",
    allow_mcp: "settings.general.allow_mcp",
-@@ -39,7 +41,7 @@ const SETTING_LABEL: Record<string, string> = {
-   o_auth_provider: "settings.sso.provider",
+@@ -40,7 +42,7 @@ const SETTING_LABEL: Record<string, string> = {
    private_site: "settings.site.private_site",
+   remote_idle_timeout_minutes: "settings.general.remote_idle_timeout",
    script_domain: "settings.site.script_domain_label",
 -  send_ip_addr_to_guest: "settings.site.send_ip_addr_to_guest",
 +  ...Object.fromEntries(guestFields.map((key) => [key, `settings.site.${key}`])),
